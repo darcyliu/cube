@@ -123,6 +123,14 @@ static NET_STATS: NetDebugStats = NetDebugStats {
     proxy_rx_pending_max: AtomicU64::new(0),
 };
 
+/// Return cumulative guest `(rx_bytes, tx_bytes)` observed by VirtIO-Net.
+pub fn traffic_bytes() -> (u64, u64) {
+    (
+        NET_STATS.rx_bytes.load(Ordering::Relaxed),
+        NET_STATS.tx_bytes.load(Ordering::Relaxed),
+    )
+}
+
 fn net_log(msg: &str) {
     if let Ok(mut f) = OpenOptions::new()
         .create(true)

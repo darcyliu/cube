@@ -55,11 +55,13 @@ fn default_gpu() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootConfig {
-    pub mode: String, // "uefi" | "freebsd"
+    pub mode: String, // "uefi" | "freebsd" | "linux"
     #[serde(default)]
     pub firmware: Option<String>,
     #[serde(default)]
     pub kernel: Option<String>,
+    #[serde(default)]
+    pub initrd: Option<String>,
     #[serde(default = "default_true")]
     pub multiuser: bool,
     #[serde(default)]
@@ -308,6 +310,21 @@ pub fn build_launch_spec(
             command.push(canonical_path_str(&kern_path)?);
             if config.boot.multiuser {
                 command.push("--multiuser".into());
+            }
+        }
+        "linux" => {
+            let kern = config
+                .boot
+                .kernel
+                .as_ref()
+                .ok_or("boot.kernel required for linux mode")?;
+            let kern_path = resolve_boot_file(kern, base, &binary_path, "kernel")?;
+            command.push("--linux".into());
+            command.push(canonical_path_str(&kern_path)?);
+            if let Some(ref initrd) = config.boot.initrd {
+                let initrd_path = resolve_boot_file(initrd, base, &binary_path, "initrd")?;
+                command.push("--initrd".into());
+                command.push(canonical_path_str(&initrd_path)?);
             }
         }
         other => return Err(format!("unsupported boot.mode '{}'", other)),

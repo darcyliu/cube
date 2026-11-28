@@ -147,31 +147,32 @@ impl Pl011Uart {
                     })
                     .expect("Failed to spawn stdin thread"),
             );
+        }
 
-            // Optional host-side command injector used by automated tests and installers.
-            // Bytes written to VMM_UART_IN are pushed into the PL011 RX FIFO.
-            if let Some(path) = std::env::var_os("VMM_UART_IN") {
-                let q_inject = Arc::clone(&rx_queue);
-                let active = running.clone();
-                workers.push(
-                    thread::Builder::new()
-                        .name("vmm-uart-inject".into())
-                        .spawn(move || {
-                            while active.load(Ordering::Relaxed) {
-                                if std::path::Path::new(&path).exists() {
-                                    if let Ok(data) = std::fs::read(&path) {
-                                        if !data.is_empty() {
-                                            Self::push_bytes(&q_inject, irq_num, &data);
-                                        }
+        // Optional host-side command injector used by automated tests, installers,
+        // and external managers (works even when interactive_stdin is false, e.g. --vnc).
+        // Bytes written to VMM_UART_IN are pushed into the PL011 RX FIFO.
+        if let Some(path) = std::env::var_os("VMM_UART_IN") {
+            let q_inject = Arc::clone(&rx_queue);
+            let active = running.clone();
+            workers.push(
+                thread::Builder::new()
+                    .name("vmm-uart-inject".into())
+                    .spawn(move || {
+                        while active.load(Ordering::Relaxed) {
+                            if std::path::Path::new(&path).exists() {
+                                if let Ok(data) = std::fs::read(&path) {
+                                    if !data.is_empty() {
+                                        Self::push_bytes(&q_inject, irq_num, &data);
                                     }
-                                    let _ = std::fs::remove_file(&path);
                                 }
-                                thread::sleep(std::time::Duration::from_millis(50));
+                                let _ = std::fs::remove_file(&path);
                             }
-                        })
-                        .expect("Failed to spawn uart inject thread"),
-                );
-            }
+                            thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    })
+                    .expect("Failed to spawn uart inject thread"),
+            );
         }
 
         Self {

@@ -4,18 +4,26 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Publisher {
     stop: mpsc::Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
 
-fn publish(path: &Path, instance_id: &str, ip: Option<Ipv4Addr>) -> std::io::Result<()> {
+fn publish(
+    path: &Path,
+    instance_id: &str,
+    ip: Option<Ipv4Addr>,
+    rx_bytes: u64,
+    tx_bytes: u64,
+) -> std::io::Result<()> {
     let data = serde_json::to_vec(&serde_json::json!({
         "version": 1,
         "instance_id": instance_id,
         "ip": ip,
+        "rx_bytes": rx_bytes,
+        "tx_bytes": tx_bytes,
     }))?;
     let next = path.with_extension("next");
     fs::write(&next, data)?;
@@ -39,21 +47,31 @@ impl Publisher {
         address: Arc<Mutex<Option<Ipv4Addr>>>,
     ) -> Result<Self, String> {
         let initial = *address.lock().unwrap();
-        publish(&path, &id, initial).map_err(|e| format!("cannot publish runtime status: {e}"))?;
+        let initial_traffic = crate::devices::virtio::net::traffic_bytes();
+        publish(&path, &id, initial, initial_traffic.0, initial_traffic.1)
+            .map_err(|e| format!("cannot publish runtime status: {e}"))?;
         let (stop, receiver) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("runtime-status".into())
             .spawn(move || {
                 let mut previous = initial;
+                let mut previous_traffic = initial_traffic;
+                let mut last_publish = Instant::now();
                 let mut reported_error = false;
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     receiver.recv_timeout(Duration::from_millis(250))
                 {
                     let current = *address.lock().unwrap();
-                    if current != previous {
-                        match publish(&path, &id, current) {
+                    let traffic = crate::devices::virtio::net::traffic_bytes();
+                    let ip_changed = current != previous;
+                    let traffic_due = traffic != previous_traffic
+                        && last_publish.elapsed() >= Duration::from_secs(1);
+                    if ip_changed || traffic_due {
+                        match publish(&path, &id, current, traffic.0, traffic.1) {
                             Ok(()) => {
                                 previous = current;
+                                previous_traffic = traffic;
+                                last_publish = Instant::now();
                                 reported_error = false;
                             }
                             Err(e) => {
@@ -66,7 +84,8 @@ impl Publisher {
                     }
                 }
                 // A NIC reset or in-process reboot must not leave an old IP behind.
-                let _ = publish(&path, &id, None);
+                let traffic = crate::devices::virtio::net::traffic_bytes();
+                let _ = publish(&path, &id, None, traffic.0, traffic.1);
             })
             .map_err(|e| format!("cannot start runtime status publisher: {e}"))?;
         Ok(Self {
