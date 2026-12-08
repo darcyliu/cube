@@ -1,9 +1,14 @@
-.PHONY: all build sign sign-networking test release clean fetch-uefi fetch-iso verify vmnet-service vmnet-service-bridge
+.PHONY: all build sign sign-networking test release clean fetch-uefi fetch-iso verify vmnet-service vmnet-service-bridge app debug-app run-app test-app
 
 all: build sign
 
 CARGO := cargo +1.89.0
-VMM_BIN := target/debug/vmm
+CUBE_BIN := target/debug/cube
+CUBE_RELEASE_BIN := target/release/cube
+APP_BUNDLE ?= dist/Cube.app
+MACOS_TARGET ?= x86_64-apple-macos10.15
+SWIFT_FLAGS ?= -O
+APP_ENTITLEMENTS ?= app/Cube/Resources/Cube.entitlements
 
 build:
 	$(CARGO) build
@@ -45,33 +50,71 @@ verify:
 	python3 -B scripts/verify.py $(VERIFY_ARGS)
 
 sign:
-	codesign --entitlements entitlements.plist --force -s - $(VMM_BIN)
+	codesign --entitlements entitlements.plist --force -s - $(CUBE_BIN)
+
+# Native macOS menu bar app. The x86_64 host target is intentional: the VMM
+# uses Hypervisor.framework's Intel API and cannot run as an Apple Silicon app.
+app: build sign
+	@mkdir -p "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources" target/swift-cache
+	swiftc $(SWIFT_FLAGS) -target $(MACOS_TARGET) -module-cache-path target/swift-cache \
+		app/Cube/Sources/ServiceManager.swift app/Cube/Sources/SystemMetrics.swift \
+		app/Cube/Sources/VMManager.swift app/Cube/Sources/ImageCacheManager.swift \
+		app/Cube/Sources/NewVMWindowController.swift app/Cube/Sources/DashboardWindowController.swift \
+		app/Cube/Sources/VMCommandsSheetController.swift app/Cube/Sources/VMLogWindowController.swift \
+		app/Cube/Sources/MenuController.swift app/Cube/Sources/PreferencesWindowController.swift \
+		app/Cube/Sources/AppDelegate.swift app/Cube/Sources/main.swift \
+		-o "$(APP_BUNDLE)/Contents/MacOS/CubeBar"
+	cp app/Cube/Resources/Info.plist "$(APP_BUNDLE)/Contents/Info.plist"
+	cp app/Cube/Resources/AppIcon.icns "$(APP_BUNDLE)/Contents/Resources/AppIcon.icns"
+	./scripts/embed-cube-helper.sh "$(CUBE_BIN)" "$(APP_BUNDLE)"
+	codesign --force --deep --sign - --entitlements $(APP_ENTITLEMENTS) "$(APP_BUNDLE)"
+
+debug-app: build
+	$(MAKE) app SWIFT_FLAGS=-g APP_ENTITLEMENTS=app/Cube/Resources/Cube.debug.entitlements
+
+run-app: app
+	open "$(APP_BUNDLE)"
+
+test-app:
+	@mkdir -p target/swift-cache
+	swiftc -target $(MACOS_TARGET) -module-cache-path target/swift-cache \
+		$(filter-out app/Cube/Sources/main.swift,$(wildcard app/Cube/Sources/*.swift)) \
+		app/Cube/Tests/VMManagementTests.swift -o target/vm-management-tests
+	target/vm-management-tests
+	swiftc -target $(MACOS_TARGET) -module-cache-path target/swift-cache \
+		$(filter-out app/Cube/Sources/main.swift,$(wildcard app/Cube/Sources/*.swift)) \
+		app/Cube/Tests/ServiceManagerTests.swift -o target/service-manager-tests
+	target/service-manager-tests
+	swiftc -target $(MACOS_TARGET) -module-cache-path target/swift-cache \
+		$(filter-out app/Cube/Sources/main.swift,$(wildcard app/Cube/Sources/*.swift)) \
+		app/Cube/Tests/VMLogLayoutTests.swift -o target/vm-log-layout-tests
+	target/vm-log-layout-tests
 
 # Long-running vmnet proxy. Build as your user first (`make all`), then `make vmnet-service`.
 # `sudo make vmnet-service` is refused: it would record SUDO_UID as root.
 vmnet-service:
-	@test "$$(id -u)" -ne 0 || { echo "[VMM] Run 'make vmnet-service' as your user, not 'sudo make'."; exit 1; }
-	@test -x $(VMM_BIN) || { echo "[VMM] Run 'make all' as your user first."; exit 1; }
-	sudo $(VMM_BIN) --vmnet-service $(if $(SUBNET),--subnet $(SUBNET),)
+	@test "$$(id -u)" -ne 0 || { echo "[Cube] Run 'make vmnet-service' as your user, not 'sudo make'."; exit 1; }
+	@test -x $(CUBE_BIN) || { echo "[Cube] Run 'make all' as your user first."; exit 1; }
+	sudo $(CUBE_BIN) --vmnet-service $(if $(SUBNET),--subnet $(SUBNET),)
 
 vmnet-service-bridge:
-	@test "$$(id -u)" -ne 0 || { echo "[VMM] Run 'make vmnet-service-bridge' as your user, not 'sudo make'."; exit 1; }
-	@test -x $(VMM_BIN) || { echo "[VMM] Run 'make all' as your user first."; exit 1; }
-	sudo $(VMM_BIN) --vmnet-service --bridge $(IFACE)
+	@test "$$(id -u)" -ne 0 || { echo "[Cube] Run 'make vmnet-service-bridge' as your user, not 'sudo make'."; exit 1; }
+	@test -x $(CUBE_BIN) || { echo "[Cube] Run 'make all' as your user first."; exit 1; }
+	sudo $(CUBE_BIN) --vmnet-service --bridge $(IFACE)
 
 # Restricted com.apple.vm.networking — needs Apple-granted App ID + provisioning profile.
 # Example:
 #   IDENTITY="Apple Development: You (TEAMID)" \
 #   PROFILE="$$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/….provisionprofile" \
-#   BUNDLE_ID=com.example.vmm \
+#   BUNDLE_ID=net.neuralengine.cube \
 #   make sign-networking
 sign-networking: build
 	IDENTITY="$(IDENTITY)" PROFILE="$(PROFILE)" BUNDLE_ID="$(BUNDLE_ID)" \
-		VMM_BIN="$(VMM_BIN)" ./scripts/sign-networking.sh
+		CUBE_BIN="$(CUBE_BIN)" ./scripts/sign-networking.sh
 
 release:
 	$(CARGO) build --release
-	codesign --entitlements entitlements.plist --force -s - target/release/vmm
+	codesign --entitlements entitlements.plist --force -s - $(CUBE_RELEASE_BIN)
 
 clean:
 	$(CARGO) clean

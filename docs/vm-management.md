@@ -16,8 +16,8 @@ Place a file such as `vms/freebsd-zfs.json` in the repository:
 ```json
 {
   "name": "freebsd-zfs",
-  "binary": "../target/debug/vmm",
-  "boot": {"mode": "uefi", "firmware": "../firmware/QEMU_EFI.fd"},
+  "binary": "../target/debug/cube",
+  "boot": {"mode": "uefi", "firmware": "../firmware/OVMF_CODE.fd"},
   "disks": [{"path": "/path/to/freebsd-zfs.img"}],
   "ram_mb": 2048,
   "cpus": 2,
@@ -34,8 +34,7 @@ Place a file such as `vms/freebsd-zfs.json` in the repository:
 }
 ```
 
-For direct FreeBSD kernel boot, use
-`"boot": {"mode": "freebsd", "kernel": "../boot/kernel/kernel", "multiuser": true}`.
+Managed x86 guests boot through OVMF and accept 128–64512 MiB of RAM.
 `disks` accepts path strings or objects with `path`, `cow`, and `read_only`.
 Set `read_only: true` for shared installation media. `efi_vars` may be set to
 an explicit path; otherwise the manager uses the instance's private
@@ -68,8 +67,8 @@ privileged instance. `vmnet-proxy` rejects it. The detached manager cannot
 authenticate through a terminal-scoped sudo ticket.
 
 `shutdown` sends `/sbin/shutdown -p now` over batch-mode SSH. It reports
-`guest-poweroff` only after the VMM exits successfully and logs a guest PSCI
-`SYSTEM_OFF`. An SSH disconnect during poweroff is expected. If the timeout
+`guest-poweroff` only after the VMM exits successfully and logs a guest ACPI
+PM1 shutdown. An SSH disconnect during poweroff is expected. If the timeout
 expires, the VM keeps running unless `--force-after-timeout` was supplied; that
 option returns `forced-after-timeout`. `stop` sends SIGTERM to the VMM process
 group, allows backend cleanup for the requested timeout, then uses SIGKILL if
@@ -96,14 +95,14 @@ passed on 2026-09-23.
 To verify it with an existing disposable install artifact, use its disk and
 matching SSH key. The check clones the disk with APFS `cp -c`, starts the clone
 through the manager, waits for SSH, asks the guest to power off, and requires
-the VMM's PSCI `SYSTEM_OFF` record. The source disk is never opened for writing.
+the VMM's ACPI PM1 shutdown record. The source disk is never opened for writing.
 Use `--efi-vars` to clone a matching EFI store when booting it depends on one.
 
 ```sh
-python3 -B scripts/check_vm_shutdown.py target/debug/vmm \
+python3 -B scripts/check_vm_shutdown.py target/debug/cube \
   --disk /path/to/install-artifacts/installed.img \
   --ssh-key /path/to/install-artifacts/id_ed25519 \
-  --firmware firmware/QEMU_EFI.fd \
+  --firmware firmware/OVMF_CODE.fd \
   --efi-vars /path/to/install-artifacts/efi-vars.fd
 ```
 

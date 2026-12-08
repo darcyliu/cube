@@ -24,6 +24,11 @@ pub struct Machine {
     pci: Option<Mutex<PciHost>>,
     i8042: Option<Arc<I8042>>,
     pub firmware: bool,
+    /// Serializes PCI INTx state transitions from vCPUs and asynchronous
+    /// device workers. PCI returns level deltas while locked, but delivery to
+    /// the IOAPIC happens after dropping that lock; without this gate, two
+    /// concurrent callers can deliver their captured levels out of order.
+    intx_delivery: Mutex<()>,
     ioapic: Mutex<IoApic>,
     lapics: Vec<Mutex<Lapic>>,
     kicks: Vec<Arc<Kick>>,
@@ -48,6 +53,7 @@ impl Machine {
             pci: pci.map(Mutex::new),
             i8042,
             firmware,
+            intx_delivery: Mutex::new(()),
             ioapic: Mutex::new(IoApic::new()),
             lapics,
             kicks,
@@ -87,19 +93,24 @@ impl Machine {
 
     pub fn pio_write(&self, port: u16, data: u64, size: usize) -> Result<(), String> {
         if let Some(pci) = &self.pci {
-            let hit = {
+            let action = {
+                let _delivery = self.intx_delivery.lock().unwrap();
                 let mut pci = pci.lock().unwrap();
                 if !pci.try_out(port, data, size) {
                     None
                 } else {
-                    Some((pci.take_action(), pci.take_intx(), pci.take_xhci_link()))
+                    let action = pci.take_action();
+                    let irqs = pci.take_intx();
+                    let link = pci.take_xhci_link();
+                    drop(pci);
+                    if let Some(link) = link {
+                        link.apply();
+                    }
+                    self.deliver_intx(irqs);
+                    Some(action)
                 }
             };
-            if let Some((action, irqs, link)) = hit {
-                if let Some(link) = link {
-                    link.apply();
-                }
-                self.deliver_intx(irqs);
+            if let Some(action) = action {
                 self.apply_pci(action);
                 return Ok(());
             }
@@ -107,7 +118,7 @@ impl Machine {
         match self.pio.write(port, data, size) {
             Ok(()) => {
                 if self.i8042.as_ref().is_some_and(|kbd| kbd.take_reboot()) {
-                    host_log(format_args!("[VMM] 8042 reset"));
+                    host_log(format_args!("[Cube] 8042 reset"));
                     vmm::terminal::request_reboot();
                     self.stop_cpus();
                 }
@@ -125,11 +136,11 @@ impl Machine {
         match action {
             PciAction::None => {}
             PciAction::Shutdown => {
-                host_log(format_args!("[VMM] PM1 shutdown"));
+                host_log(format_args!("[Cube] PM1 shutdown"));
                 self.stop_cpus();
             }
             PciAction::Reboot => {
-                host_log(format_args!("[VMM] port 0xCF9 reset"));
+                host_log(format_args!("[Cube] port 0xCF9 reset"));
                 vmm::terminal::request_reboot();
                 self.stop_cpus();
             }
@@ -157,7 +168,7 @@ impl Machine {
         }));
     }
 
-    /// Install the net RX hook, then latch anything already pending. The hook
+    /// Install network RX and disk completion hooks, then latch pending work. The hook
     /// is stored while `PciHost` is locked and invoked only after that lock drops.
     pub fn wire_net_irq(self: &Arc<Self>) {
         let Some(pci) = &self.pci else {
@@ -196,6 +207,8 @@ impl Machine {
     pub fn join_net_worker(&self) {
         let worker = self.take_net_worker();
         join_foreign_worker(worker);
+        let workers = self.pci.as_ref().map(|pci| pci.lock().unwrap().take_block_workers()).unwrap_or_default();
+        for worker in workers { join_foreign_worker(Some(worker)); }
     }
 
     fn take_net_worker(&self) -> Option<JoinHandle<()>> {
@@ -205,10 +218,41 @@ impl Machine {
             .and_then(|pci| pci.lock().unwrap().take_net_worker())
     }
 
+    pub fn console_input(&self, data: &[u8], size: Option<(u16,u16)>) -> bool {
+        let Some(pci) = &self.pci else { return false };
+        let _delivery = self.intx_delivery.lock().unwrap();
+        let (accepted,irqs) = pci.lock().unwrap().console_input(data,size);
+        self.deliver_intx(irqs);
+        accepted
+    }
+    pub fn host_input(&self, event: vmm::devices::virtio::input::HostEvent) {
+        if let Some(pci) = &self.pci {
+            let _delivery = self.intx_delivery.lock().unwrap();
+            let irqs = pci.lock().unwrap().host_input(event);
+            self.deliver_intx(irqs);
+        }
+    }
+    pub fn vsock_irq(&self) {
+        if let Some(pci) = &self.pci {
+            let _delivery = self.intx_delivery.lock().unwrap();
+            let irqs = pci.lock().unwrap().latch_vsock_irq();
+            self.deliver_intx(irqs);
+        }
+    }
+
+    pub fn balloon_config_change(&self) {
+        if let Some(pci) = &self.pci {
+            let _delivery = self.intx_delivery.lock().unwrap();
+            let irqs = pci.lock().unwrap().balloon_config_change();
+            self.deliver_intx(irqs);
+        }
+    }
+
     fn kick_net_irq(&self) {
         let Some(pci) = &self.pci else {
             return;
         };
+        let _delivery = self.intx_delivery.lock().unwrap();
         let irqs = pci.lock().unwrap().latch_net_irq();
         self.deliver_intx(irqs);
     }
@@ -355,6 +399,7 @@ impl Machine {
         if let Some((ctrl, offset)) = xhci {
             return Some(lock_xhci(&ctrl).read(offset, size));
         }
+        let _delivery = self.intx_delivery.lock().unwrap();
         let mut pci = pci.lock().unwrap();
         let value = pci.mmio_read(gpa, size)?;
         let irqs = pci.take_intx();
@@ -375,6 +420,7 @@ impl Machine {
             lock_xhci(&ctrl).write(offset, value, size);
             return true;
         }
+        let delivery = self.intx_delivery.lock().unwrap();
         let (irqs, tx) = {
             let mut pci = pci.lock().unwrap();
             if !pci.mmio_write(gpa, value, size) {
@@ -382,11 +428,13 @@ impl Machine {
             }
             (pci.take_intx(), pci.take_tx())
         };
-        // PciHost is already dropped, so vmnet_write does not block config,
-        // virtio-blk, or the RX hook. The helper delivers this delta before
-        // the send; applying it afterwards sticks GSI 17 active-low if another
-        // vCPU deasserts during vmnet_write. The TX bytes are already copied.
-        deliver_intx_then_send(irqs, tx, |irqs| self.deliver_intx(irqs));
+        // Deliver the captured PCI level before releasing the serialization
+        // gate. TX can block on vmnet, so send only after both PCI and the
+        // interrupt gate are released.
+        deliver_intx_then_send(irqs, tx, |irqs| {
+            self.deliver_intx(irqs);
+            drop(delivery);
+        });
         true
     }
 
@@ -400,9 +448,20 @@ impl Machine {
                 continue;
             };
             match ipi.mode {
-                DeliveryMode::Init => self.kicks[index].init_ipi(),
+                DeliveryMode::Init => {
+                    if self.kicks[index].init_ipi() {
+                        host_log(format_args!(
+                            "[Cube] vCPU {index} INIT, waiting for SIPI"
+                        ));
+                    }
+                }
                 DeliveryMode::Startup => {
-                    self.kicks[index].sipi(ipi.vector);
+                    if self.kicks[index].sipi(ipi.vector) {
+                        host_log(format_args!(
+                            "[Cube] vCPU {index} SIPI vector {:#x}",
+                            ipi.vector
+                        ));
+                    }
                 }
                 DeliveryMode::Fixed => {
                     self.lapics[index].lock().unwrap().raise(ipi.vector, false);
@@ -464,10 +523,9 @@ impl Machine {
 
 impl Drop for Machine {
     fn drop(&mut self) {
-        // boot_cpus joins first. If the hook's Arc is the last owner, Drop
-        // runs on the RX thread and joining it deadlocks.
-        let worker = self.take_net_worker();
-        join_foreign_worker(worker);
+        // boot_cpus normally joins first. A hook may hold the last Arc,
+        // so join_foreign_worker avoids joining the current I/O thread.
+        self.join_net_worker();
     }
 }
 
@@ -507,11 +565,11 @@ fn trace_unhandled_pio(port: u16, write: bool, data: u64, size: usize) {
     seen.push(port);
     if write {
         host_log(format_args!(
-            "[VMM] unhandled PIO write {port:#04x} val {data:#x} size {size}"
+            "[Cube] unhandled PIO write {port:#04x} val {data:#x} size {size}"
         ));
     } else {
         host_log(format_args!(
-            "[VMM] unhandled PIO read {port:#04x} size {size}"
+            "[Cube] unhandled PIO read {port:#04x} size {size}"
         ));
     }
 }
@@ -524,7 +582,7 @@ fn note_unmapped_mmio(gpa: u64) {
         return;
     }
     seen.push(page);
-    host_log(format_args!("[VMM] unmapped MMIO {gpa:#x}"));
+    host_log(format_args!("[Cube] unmapped MMIO {gpa:#x}"));
 }
 
 pub fn mono_ns() -> u64 {

@@ -4,6 +4,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
+mod worker;
+use worker::Worker;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static BLK_IOS: AtomicU64 = AtomicU64::new(0);
@@ -28,6 +30,7 @@ const VIRTIO_BLK_F_SIZE_MAX: u64 = 1 << 1;
 const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
 const VIRTIO_BLK_F_RO: u64 = 1 << 5;
 const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
+const VIRTIO_BLK_F_MQ: u64 = 1 << 12;
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 
@@ -356,11 +359,13 @@ impl BlockBackend for CowBackend {
 
 pub struct VirtioBlock {
     backend: Option<Box<dyn BlockBackend>>,
+    worker: Option<Worker>,
+    read_only: bool,
+    pub(crate) bus_master: bool,
     capacity_sectors: u64,
     status: u32,
     driver_features: u64,
-    pub(crate) queue: VirtQueue,
-    used_idx: u16,
+    pub(crate) queues: Vec<VirtQueue>,
     #[allow(dead_code)]
     irq_num: u32,
     serial_id: String,
@@ -375,21 +380,32 @@ impl VirtioBlock {
         mem: Arc<GuestMemory>,
     ) -> Self {
         let capacity_sectors = backend.as_ref().map(|b| b.size_bytes() / 512).unwrap_or(0);
+        let read_only = backend.as_ref().is_some_and(|b| b.is_read_only());
         Self {
             backend,
+            worker: None,
+            read_only,
+            bus_master: false,
             capacity_sectors,
             status: 0,
             driver_features: 0,
-            queue: VirtQueue {
+            queues: vec![VirtQueue {
                 max_size: VTBLK_QUEUE_SIZE,
                 size: VTBLK_QUEUE_SIZE,
                 ..Default::default()
-            },
-            used_idx: 0,
+            }],
             irq_num,
             serial_id: serial_id.to_string(),
             mem,
         }
+    }
+
+    pub fn configure_queues(&mut self, count: u32) -> Result<(), String> {
+        if !(1..=16).contains(&count) || self.status != 0 {
+            return Err("block queue count must be 1–16 and configured before activation".into());
+        }
+        self.queues.resize(count as usize, self.queues[0]);
+        Ok(())
     }
 
     pub fn from_raw(
@@ -434,13 +450,13 @@ impl VirtioBlock {
     pub(crate) fn set_status(&mut self, status: u32) {
         self.status = status;
         if status == 0 {
+            if let Some(worker) = &mut self.worker { worker.reset(); }
             self.driver_features = 0;
-            self.queue = VirtQueue {
+            self.queues.fill(VirtQueue {
                 max_size: VTBLK_QUEUE_SIZE,
                 size: VTBLK_QUEUE_SIZE,
                 ..Default::default()
-            };
-            self.used_idx = 0;
+            });
         }
     }
 
@@ -479,7 +495,10 @@ impl VirtioBlock {
             | VIRTIO_BLK_F_FLUSH
             | VIRTIO_RING_F_INDIRECT_DESC
             | VIRTIO_F_VERSION_1;
-        if self.backend.as_ref().is_some_and(|b| b.is_read_only()) {
+        if self.queues.len() > 1 {
+            features |= VIRTIO_BLK_F_MQ;
+        }
+        if self.read_only {
             features |= VIRTIO_BLK_F_RO;
         }
         features
@@ -487,7 +506,8 @@ impl VirtioBlock {
 
     /// Same layout the MMIO device exposed: capacity, size_max, seg_max, blk_size.
     pub(crate) fn read_config(&self, offset: usize, size: usize) -> u64 {
-        let mut cfg = [0u8; 32];
+        let mut cfg = [0u8; 36];
+        cfg[34..36].copy_from_slice(&(self.queues.len() as u16).to_le_bytes());
         cfg[0..8].copy_from_slice(&self.capacity_sectors.to_le_bytes());
         cfg[8..12].copy_from_slice(&(1024u32 * 1024).to_le_bytes());
         cfg[12..16].copy_from_slice(&VTBLK_SEG_MAX.to_le_bytes());
@@ -503,12 +523,23 @@ impl VirtioBlock {
     }
 
     /// Returns whether the guest should see a queue interrupt.
-    pub(crate) fn process_queue(&mut self) -> bool {
-        if !self.queue.ready || self.queue.avail_ring == 0 || self.queue.desc_table == 0 {
+    pub(crate) fn process_queue(&mut self, index: usize) -> bool {
+        if self.worker.is_some() {
+            self.submit_async(index);
+            return false;
+        }
+        if index >= self.queues.len() || (index != 0 && self.driver_features & VIRTIO_BLK_F_MQ == 0)
+        {
+            return false;
+        }
+        if !self.queues[index].ready
+            || self.queues[index].avail_ring == 0
+            || self.queues[index].desc_table == 0
+        {
             return false;
         }
 
-        let q_size = self.queue.size;
+        let q_size = self.queues[index].size;
         if q_size == 0 {
             return false;
         }
@@ -516,7 +547,7 @@ impl VirtioBlock {
         // Drain the avail ring until it stops moving. Publish used.idx with a
         // SeqCst fence so the other vCPU cannot observe the index before the
         // used-ring slot (fsck Phase 1 hangs without this on SMP).
-        let count = match self.queue.pending_count(&self.mem) {
+        let count = match self.queues[index].pending_count(&self.mem) {
             Ok(n) => n,
             Err(_) => {
                 self.status |= VIRTIO_STATUS_NEEDS_RESET;
@@ -526,19 +557,20 @@ impl VirtioBlock {
         let mut processed_any = false;
         for _ in 0..count {
             std::sync::atomic::fence(Ordering::SeqCst);
-            let avail_idx = match self.mem.read_u16(self.queue.avail_ring + 2) {
+            let avail_idx = match self.mem.read_u16(self.queues[index].avail_ring + 2) {
                 Ok(idx) => idx,
                 Err(e) => {
                     eprintln!("[VirtIO-Blk Error] Failed to read avail ring idx: {}", e);
                     break;
                 }
             };
-            if self.queue.last_avail_idx == avail_idx {
+            if self.queues[index].last_avail_idx == avail_idx {
                 break;
             }
 
-            let ring_elem_offset =
-                self.queue.avail_ring + 4 + 2 * (self.queue.last_avail_idx as u64 % q_size as u64);
+            let ring_elem_offset = self.queues[index].avail_ring
+                + 4
+                + 2 * (self.queues[index].last_avail_idx as u64 % q_size as u64);
             let head_desc = match self.mem.read_u16(ring_elem_offset) {
                 Ok(h) => h,
                 Err(e) => {
@@ -550,10 +582,14 @@ impl VirtioBlock {
                 }
             };
 
-            let bytes_transferred = self.handle_request(head_desc, q_size);
-            publish_used(&self.mem, &mut self.queue, head_desc, bytes_transferred);
-            self.used_idx = self.queue.used_idx;
-            self.queue.last_avail_idx = self.queue.last_avail_idx.wrapping_add(1);
+            let bytes_transferred = self.handle_request(head_desc, index);
+            publish_used(
+                &self.mem,
+                &mut self.queues[index],
+                head_desc,
+                bytes_transferred,
+            );
+            self.queues[index].last_avail_idx = self.queues[index].last_avail_idx.wrapping_add(1);
             processed_any = true;
             let n = BLK_IOS.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 || n % 256 == 0 {
@@ -565,22 +601,21 @@ impl VirtioBlock {
                     let _ = writeln!(
                         f,
                         "ios={} last_avail={} used_idx={} qsize={}",
-                        n, self.queue.last_avail_idx, self.used_idx, q_size
+                        n, self.queues[index].last_avail_idx, self.queues[index].used_idx, q_size
                     );
                 }
             }
         }
 
-        processed_any && avail_wants_interrupt(&self.mem, self.queue.avail_ring)
+        processed_any && avail_wants_interrupt(&self.mem, self.queues[index].avail_ring)
     }
 
-    fn handle_request(&mut self, head_desc: u16, q_size: u32) -> u32 {
-        let _ = q_size;
-        let descriptors = match self.queue.descriptors(
+    fn handle_request(&mut self, head_desc: u16, index: usize) -> u32 {
+        let descriptors = match self.queues[index].descriptors(
             &self.mem,
             head_desc,
             self.driver_features & VIRTIO_RING_F_INDIRECT_DESC != 0,
-            MAX_CHAIN_BYTES,
+            u32::MAX as usize,
         ) {
             Ok(d) => d
                 .into_iter()
@@ -613,9 +648,6 @@ impl VirtioBlock {
         let sector = self.mem.read_u64(hdr_addr + 8).unwrap_or(u64::MAX);
         let data = &descriptors[1..descriptors.len() - 1];
         let total_len: usize = data.iter().map(|d| d.1 as usize).sum();
-        if data.iter().any(|d| d.1 > 1024 * 1024) {
-            return reject();
-        }
         if matches!(
             req_type,
             VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_GET_ID
@@ -643,48 +675,28 @@ impl VirtioBlock {
         let mut status = VIRTIO_BLK_S_OK;
 
         match req_type {
-            VIRTIO_BLK_T_IN => {
-                if let Some(ref mut backend) = self.backend {
-                    let mut file_offset = offset.unwrap();
-                    for i in 1..descriptors.len() - 1 {
-                        let (buf_addr, buf_len, _) = descriptors[i];
-                        let mut temp_buf = vec![0u8; buf_len as usize];
-                        if backend.read_exact_at(file_offset, &mut temp_buf).is_ok() {
-                            if self.mem.write(buf_addr, &temp_buf).is_err() {
-                                status = VIRTIO_BLK_S_IOERR;
-                                break;
-                            }
-                            total_bytes += buf_len;
-                            file_offset += buf_len as u64;
+            VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT => {
+                let Some(backend) = &mut self.backend else { return reject(); };
+                let mut file_offset = offset.unwrap();
+                // Firmware can submit a whole EFI executable in a single descriptor.
+                // Keep the bounce buffer bounded independently of the guest's transfer.
+                let mut buffer = vec![0; total_len.min(256 * 1024)];
+                'transfer: for &(addr, len, _) in data {
+                    let mut done = 0;
+                    while done < len {
+                        let count = ((len - done) as usize).min(buffer.len());
+                        let chunk = &mut buffer[..count];
+                        let gpa = addr + u64::from(done);
+                        let ok = if req_type == VIRTIO_BLK_T_IN {
+                            backend.read_exact_at(file_offset, chunk).is_ok() && self.mem.write(gpa, chunk).is_ok()
                         } else {
-                            status = VIRTIO_BLK_S_IOERR;
-                            break;
-                        }
+                            self.mem.read(gpa, chunk).is_ok() && backend.write_all_at(file_offset, chunk).is_ok()
+                        };
+                        if !ok { status = VIRTIO_BLK_S_IOERR; break 'transfer; }
+                        if req_type == VIRTIO_BLK_T_IN { total_bytes += count as u32; }
+                        done += count as u32;
+                        file_offset += count as u64;
                     }
-                } else {
-                    status = VIRTIO_BLK_S_IOERR;
-                }
-            }
-            VIRTIO_BLK_T_OUT => {
-                if let Some(ref mut backend) = self.backend {
-                    let mut file_offset = offset.unwrap();
-                    for i in 1..descriptors.len() - 1 {
-                        let (buf_addr, buf_len, _) = descriptors[i];
-                        let mut temp_buf = vec![0u8; buf_len as usize];
-                        if self.mem.read(buf_addr, &mut temp_buf).is_ok() {
-                            if backend.write_all_at(file_offset, &temp_buf).is_ok() {
-                                file_offset += buf_len as u64;
-                            } else {
-                                status = VIRTIO_BLK_S_IOERR;
-                                break;
-                            }
-                        } else {
-                            status = VIRTIO_BLK_S_IOERR;
-                            break;
-                        }
-                    }
-                } else {
-                    status = VIRTIO_BLK_S_IOERR;
                 }
             }
             VIRTIO_BLK_T_FLUSH => {
@@ -812,15 +824,46 @@ mod tests {
     }
 
     #[test]
+    fn second_request_queue_requires_negotiation_and_resets_independently_of_layout() {
+        let mem = Arc::new(GuestMemory::allocate(0, 0x8000).unwrap());
+        let mut disk = VirtioBlock::new(None, 0, "test", Arc::clone(&mem));
+        disk.configure_queues(2).unwrap();
+        assert_eq!(disk.read_config(34, 2), 2);
+        disk.queues[1] = VirtQueue {
+            size: 8,
+            max_size: VTBLK_QUEUE_SIZE,
+            ready: true,
+            desc_table: 0x1000,
+            avail_ring: 0x2000,
+            used_ring: 0x3000,
+            ..Default::default()
+        };
+        mem.write_u16(0x2002, 1).unwrap();
+        assert!(!disk.process_queue(1));
+        assert_eq!(disk.queues[1].used_idx, 0);
+        disk.set_driver_feature_word(0, VIRTIO_BLK_F_MQ as u32);
+        disk.process_queue(1);
+        assert_eq!(mem.read_u16(0x3002).unwrap(), 1);
+        assert_eq!(disk.queues[0].used_idx, 0);
+        disk.set_status(0);
+        assert!(
+            disk.queues
+                .iter()
+                .all(|queue| !queue.ready && queue.used_idx == 0)
+        );
+        assert_eq!(disk.read_config(34, 2), 2);
+    }
+
+    #[test]
     fn huge_sector_and_wrong_descriptor_direction_are_rejected_before_io() {
         let dir = TestDir::new();
         let path = dir.file("disk", &[0x11; 1024]);
         let mem = Arc::new(GuestMemory::from_buffer(0, &vec![0; 0x10000]).unwrap());
         let mut disk = VirtioBlock::from_raw(name(&path), false, 34, "test", mem.clone()).unwrap();
-        disk.queue.ready = true;
-        disk.queue.desc_table = 0x1000;
-        disk.queue.avail_ring = 0x1800;
-        disk.queue.used_ring = 0x1900;
+        disk.queues[0].ready = true;
+        disk.queues[0].desc_table = 0x1000;
+        disk.queues[0].avail_ring = 0x1800;
+        disk.queues[0].used_ring = 0x1900;
         for (idx, addr, len, flags, next) in [
             (0, 0x2000, 16, 1, 1),
             (1, 0x3000, 512, 1, 2),
@@ -835,16 +878,16 @@ mod tests {
         mem.write_u32(0x2000, VIRTIO_BLK_T_OUT).unwrap();
         mem.write_u64(0x2008, 1u64 << 55).unwrap();
         mem.write(0x3000, &[0x99; 512]).unwrap();
-        assert_eq!(disk.handle_request(0, 128), 1);
+        assert_eq!(disk.handle_request(0, 0), 1);
         assert_eq!(mem.read_u16(0x4000).unwrap(), VIRTIO_BLK_S_IOERR as u16);
         assert_eq!(std::fs::read(&path).unwrap(), [0x11; 1024]);
         mem.write_u64(0x2008, 0).unwrap();
         mem.write_u16(0x101c, VRING_DESC_F_NEXT | VRING_DESC_F_WRITE)
             .unwrap();
-        assert_eq!(disk.handle_request(0, 128), 1);
+        assert_eq!(disk.handle_request(0, 0), 1);
         assert_eq!(std::fs::read(&path).unwrap(), [0x11; 1024]);
         mem.write_u16(0x101c, VRING_DESC_F_NEXT).unwrap();
-        assert_eq!(disk.handle_request(0, 128), 1);
+        assert_eq!(disk.handle_request(0, 0), 1);
         assert_eq!(mem.read_u16(0x4000).unwrap(), VIRTIO_BLK_S_OK as u16);
         assert_eq!(std::fs::read(path).unwrap()[0], 0x99);
     }

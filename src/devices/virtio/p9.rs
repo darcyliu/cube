@@ -46,7 +46,7 @@ impl P9Core<Backend> {
     pub fn open(config: &ShareConfig, mem: Arc<GuestMemory>) -> Result<Self, String> {
         let backend = Backend::start(config)?;
         eprintln!(
-            "[VMM] 9P share '{}' {} ({})",
+            "[Cube] 9P share '{}' {} ({})",
             config.tag,
             config.path.display(),
             if config.read_only { "ro" } else { "rw" }
@@ -233,7 +233,7 @@ impl<T: NineP + Send> VirtioPciDev for P9Core<T> {
     fn pci_ident(&self) -> PciIdent {
         PciIdent {
             device_id: 0x1049,
-            subsystem_id: 9,
+            subsystem_id: 0x1100,
             // QEMU virtio-9p-pci class_id 0x2: base class 0, subclass 2.
             class: 0x00,
             subclass: 0x02,
@@ -241,15 +241,18 @@ impl<T: NineP + Send> VirtioPciDev for P9Core<T> {
         }
     }
 
-    fn queue(&self) -> &VirtQueue {
-        &self.queue
+    fn queue(&self, index: u16) -> Option<&VirtQueue> {
+        (index == 0).then_some(&self.queue)
     }
 
-    fn queue_mut(&mut self) -> &mut VirtQueue {
-        &mut self.queue
+    fn queue_mut(&mut self, index: u16) -> Option<&mut VirtQueue> {
+        (index == 0).then_some(&mut self.queue)
     }
 
-    fn set_queue_ready(&mut self, ready: bool) {
+    fn set_queue_ready(&mut self, index: u16, ready: bool) {
+        if index != 0 {
+            return;
+        }
         if !ready {
             self.epoch = self.epoch.wrapping_add(1);
             self.queue.last_avail_idx = 0;
@@ -334,7 +337,10 @@ impl<T: NineP + Send> VirtioPciDev for P9Core<T> {
         u64::from_le_bytes(raw)
     }
 
-    fn process_queue(&mut self) -> bool {
+    fn process_queue(&mut self, index: u16) -> bool {
+        if index != 0 {
+            return false;
+        }
         P9Core::process_queue(self)
     }
 
@@ -501,8 +507,8 @@ mod tests {
         // No disk image: placement only needs a function in front of 9p.
         let block = crate::devices::virtio::block::VirtioBlock::new(None, 0, "vtbd0", block_mem);
         pci.add_block(block).unwrap();
-        let p9 = P9Core::new("work".into(), mem, Idle);
-        pci.add_p9(p9).unwrap();
+        let p9 = P9Core::new("work".into(), Arc::clone(&mem), Idle);
+        pci.add_share(Box::new(p9)).unwrap();
         assert_eq!(pci.virtio_gsis(), vec![16, 18]);
         assert!(pci.prt().contains(&(4 << 16, 18)));
         assert!(!pci.virtio_gsis().contains(&17));
@@ -511,7 +517,7 @@ mod tests {
         assert_eq!(cfg_in(&mut pci, 0x1800, 4), 0xffff_ffff);
         assert_eq!(cfg_in(&mut pci, 0x2000, 4), 0x1049_1af4);
         assert_eq!(cfg_in(&mut pci, 0x2008, 4), 0x0002_0001);
-        assert_eq!(cfg_in(&mut pci, 0x202c, 4), 0x0009_1af4);
+        assert_eq!(cfg_in(&mut pci, 0x202c, 4), 0x1100_1af4);
         assert_eq!((cfg_in(&mut pci, 0x203c, 4) >> 8) & 0xff, 1);
 
         let mut ptr = cfg_in(&mut pci, 0x2034, 1) as u8;
@@ -534,6 +540,13 @@ mod tests {
             pci.mmio_read(0xC000_4000 + 0x3002, 4).unwrap(),
             u64::from(u32::from_le_bytes(*b"work"))
         );
+
+        pci.add_share(Box::new(P9Core::new("extra".into(), mem, Idle)))
+            .unwrap();
+        assert!(pci.prt().contains(&(11 << 16, 25)));
+        assert_eq!(cfg_in(&mut pci, 0x5800, 4), 0x1049_1af4);
+        cfg(&mut pci, 0x5804, 0x6, 2);
+        assert_eq!(pci.mmio_read(0xC000_8000 + 0x3000, 2), Some(5));
     }
 
     fn put_desc(mem: &GuestMemory, idx: u64, addr: u64, len: u32, flags: u16, next: u16) {

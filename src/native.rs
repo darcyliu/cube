@@ -8,13 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use vmm::devices::display::Ramfb;
+#[cfg(test)]
 use vmm::devices::usb::xhci::XhciController;
+use vmm::devices::virtio::input::HostInput;
 use vmm::memory::GuestMemory;
 
 struct Attached {
     memory: Arc<GuestMemory>,
     fb: Arc<Ramfb>,
-    usb: Arc<Mutex<XhciController>>,
+    usb: Arc<dyn HostInput>,
     /// Absolute range passed to `XhciController::new`. The guest mode can change later.
     tablet: (u16, u16),
     keys: BTreeSet<u16>,
@@ -33,9 +35,7 @@ fn lock_attached() -> MutexGuard<'static, Option<Attached>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn lock_usb(usb: &Mutex<XhciController>) -> MutexGuard<'_, XhciController> {
-    usb.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+
 
 unsafe extern "C" {
     fn vmm_cocoa_run(width: u32, height: u32) -> bool;
@@ -54,7 +54,7 @@ pub struct Attachment;
 pub fn attach(
     memory: Arc<GuestMemory>,
     fb: Arc<Ramfb>,
-    usb: Arc<Mutex<XhciController>>,
+    usb: Arc<dyn HostInput>,
     tablet: (u16, u16),
 ) -> Attachment {
     *lock_attached() = Some(Attached {
@@ -100,7 +100,6 @@ fn release_input() {
         let usb = Arc::clone(&state.usb);
         (keys, x, y, usb)
     };
-    let mut usb = lock_usb(&usb);
     for key in keys {
         usb.key_event(key, false);
     }
@@ -161,18 +160,19 @@ extern "C" fn vmm_native_geometry(width: *mut u32, height: *mut u32, stride: *mu
 
 #[unsafe(no_mangle)]
 extern "C" fn vmm_native_copy_frame(target: *mut c_void, length: usize) -> bool {
-    let Some((memory, cfg)) = (|| {
+    let Some((memory, fb)) = (|| {
         let lock = lock_attached();
         let state = lock.as_ref()?;
-        Some((Arc::clone(&state.memory), state.fb.config()))
+        Some((Arc::clone(&state.memory), Arc::clone(&state.fb)))
     })() else {
         return false;
     };
+    let cfg = fb.config();
     if target.is_null() || length != cfg.pixel_bytes() {
         return false;
     }
     let pixels = unsafe { std::slice::from_raw_parts_mut(target.cast::<u8>(), length) };
-    memory.read(cfg.gpa, pixels).is_ok()
+    fb.read_pixels(&memory, cfg, pixels).is_ok()
 }
 
 #[unsafe(no_mangle)]
@@ -190,7 +190,7 @@ extern "C" fn vmm_native_key(mac_keycode: u16, down: bool) {
         }
         Arc::clone(&state.usb)
     };
-    lock_usb(&usb).key_event(code, down);
+    usb.key_event(code, down);
 }
 
 #[unsafe(no_mangle)]
@@ -208,7 +208,7 @@ extern "C" fn vmm_native_pointer(x: u16, y: u16, buttons: u8) {
             scale_axis(y, cfg.height, state.tablet.1),
         )
     };
-    lock_usb(&usb).pointer_event(sx, sy, buttons);
+    usb.pointer_event(sx, sy, buttons);
 }
 
 // macOS virtual keycodes describe physical US-layout keys. Keep the mapping
@@ -365,7 +365,7 @@ mod tests {
         let attachment = attach(
             Arc::clone(&memory),
             Arc::clone(&fb),
-            Arc::clone(&usb),
+            usb.clone(),
             (8, 4),
         );
         let mut width = 0;

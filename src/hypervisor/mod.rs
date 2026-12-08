@@ -188,6 +188,8 @@ pub const CPU_BASED_TSC_OFFSET: u64 = 1 << 3;
 pub const CPU_BASED2_EPT: u64 = 1 << 1;
 pub const CPU_BASED2_VPID: u64 = 1 << 5;
 pub const CPU_BASED2_UNRESTRICTED: u64 = 1 << 7;
+/// Enable INVPCID. Without this bit the instruction raises #UD.
+pub const CPU_BASED2_INVPCID: u64 = 1 << 12;
 pub const VMEXIT_SAVE_IA32_PAT: u64 = 1 << 18;
 pub const VMEXIT_LOAD_IA32_PAT: u64 = 1 << 19;
 pub const VMEXIT_SAVE_EFER: u64 = 1 << 20;
@@ -227,6 +229,10 @@ pub const ACTIVITY_HLT: u64 = 1;
 pub const IRQ_INFO_VALID: u64 = 1 << 31;
 
 pub const IA32_PAT: u32 = 0x277;
+pub const IA32_STAR: u32 = 0xc000_0081;
+pub const IA32_LSTAR: u32 = 0xc000_0082;
+pub const IA32_CSTAR: u32 = 0xc000_0083;
+pub const IA32_SFMASK: u32 = 0xc000_0084;
 pub const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
 pub const PAT_RESET: u64 = 0x0007_0406_0007_0406;
 
@@ -287,6 +293,7 @@ unsafe extern "C" {
     pub fn hv_vcpu_destroy(vcpu: hv_vcpuid_t) -> hv_return_t;
     pub fn hv_vcpu_get_exec_time(vcpu: hv_vcpuid_t, time: *mut u64) -> hv_return_t;
     pub fn hv_vcpu_enable_native_msr(vcpu: hv_vcpuid_t, msr: u32, enable: bool) -> hv_return_t;
+    pub fn hv_vcpu_invalidate_tlb(vcpu: hv_vcpuid_t) -> hv_return_t;
 
     pub fn hv_vmx_vcpu_read_vmcs(vcpu: hv_vcpuid_t, field: u32, value: *mut u64) -> hv_return_t;
     pub fn hv_vmx_vcpu_write_vmcs(vcpu: hv_vcpuid_t, field: u32, value: u64) -> hv_return_t;

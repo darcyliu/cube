@@ -94,7 +94,7 @@ From the repository root:
 
 ```sh
 make all
-python3 scripts/check_install.py target/debug/vmm \
+python3 scripts/check_install.py target/debug/cube \
   --iso FreeBSD-14.4-RELEASE-arm64-aarch64-disc1.iso
 ```
 
@@ -187,7 +187,7 @@ The user confirmed a complete successful privileged run with FreeBSD
 14.4-RELEASE ARM64 disc1, a newly created 12 GiB disk, two vCPUs, and 2048 MiB RAM:
 
 ```sh
-sudo python3 scripts/check_install.py /tmp/vmm-gui-fix/debug/vmm \
+sudo python3 scripts/check_install.py /tmp/cube-gui-fix/debug/cube \
   --iso FreeBSD-14.4-RELEASE-arm64-aarch64-disc1.iso
 ```
 

@@ -1,6 +1,5 @@
 //! Non-transitional virtio-pci 1.0 transport. No MSI-X and no virtio-mmio
-//! register file. INTx is active-low. Block is one queue, 9p is one queue,
-//! and net is RX then TX.
+//! register file. INTx is active-low. Each function exposes its own queue layout.
 
 use std::thread::JoinHandle;
 
@@ -18,6 +17,14 @@ pub struct PciIrq {
 
 pub(crate) const PCI_HOLE_START: u64 = 0xC000_0000;
 pub(crate) const PCI_HOLE_END: u64 = 0xFEC0_0000;
+/// Lowest GPA OVMF's i440fx 32-bit window uses. With 2 GiB of RAM or less
+/// that window starts at 2 GiB (`Uc32Base`). Default BAR values stay at
+/// [`PCI_HOLE_START`].
+pub(crate) const PCI_MMIO_LOW: u64 = 0x8000_0000;
+/// QEMU `PCI_SUBDEVICE_ID_QEMU`. OVMF Virtio10Dxe binds a non-transitional
+/// device only when this is at least `0x40`. The virtio id is
+/// `device_id - 0x1040`, not this field.
+const SUBSYSTEM_VIRTIO10: u16 = 0x1100;
 pub(crate) const VIRTIO_BAR_SIZE: u64 = 0x4000;
 /// Clear of the six virtio-blk defaults (`hole + n * 16 KiB`).
 pub(crate) const NET_BAR: u32 = 0xC010_0000;
@@ -31,7 +38,8 @@ const COMMON_LEN: u64 = 0x38;
 const NOTIFY_OFF: u64 = 0x1000;
 const ISR_OFF: u64 = 0x2000;
 const DEVCFG_OFF: u64 = 0x3000;
-const DEVCFG_LEN: u64 = 32;
+const BLOCK_CONFIG_LEN: u32 = 36;
+const NET_CONFIG_LEN: u32 = 32;
 
 pub struct PciIdent {
     pub device_id: u16,
@@ -45,17 +53,27 @@ pub struct PciIdent {
 /// its own path because TX returns a batch the vCPU sends after dropping PCI.
 pub trait VirtioPciDev: Send {
     fn pci_ident(&self) -> PciIdent;
-    fn queue(&self) -> &VirtQueue;
-    fn queue_mut(&mut self) -> &mut VirtQueue;
-    fn set_queue_ready(&mut self, ready: bool);
+    fn num_queues(&self) -> u16 {
+        1
+    }
+    fn queue(&self, index: u16) -> Option<&VirtQueue>;
+    fn queue_mut(&mut self, index: u16) -> Option<&mut VirtQueue>;
+    fn set_queue_ready(&mut self, index: u16, ready: bool);
     fn device_feature_word(&self, select: u32) -> u32;
     fn driver_feature_word(&self, select: u32) -> u32;
     fn set_driver_feature_word(&mut self, select: u32, word: u32);
     fn status(&self) -> u32;
     fn set_status(&mut self, status: u32);
     fn read_config(&self, offset: usize, size: usize) -> u64;
+    fn set_bus_master(&self, _enabled: bool) {}
+    fn take_irq_pending(&self) -> bool { false }
+    fn console_input(&mut self, _data: &[u8]) -> (bool,bool) { (false,false) }
+    fn resize_console(&mut self, _cols: u16, _rows: u16) -> bool { false }
+    fn host_input(&mut self, _event: super::input::HostEvent) -> bool { false }
+    fn config_generation(&self) -> u8 { 0 }
+    fn write_config(&mut self, _offset: usize, _size: usize, _data: u64) {}
     /// Returns whether the guest should see a queue interrupt (ISR bit 0).
-    fn process_queue(&mut self) -> bool;
+    fn process_queue(&mut self, index: u16) -> bool;
     /// ISR bit 1. Cleared when observed so a later read does not re-raise.
     fn consume_config_isr(&mut self) -> bool {
         false
@@ -65,14 +83,15 @@ pub trait VirtioPciDev: Send {
 enum Dev {
     Block(VirtioBlock),
     Net(VirtioNet),
-    P9(Box<dyn VirtioPciDev>),
+    Device(Box<dyn VirtioPciDev>),
 }
 
 impl Dev {
     fn num_queues(&self) -> u16 {
         match self {
-            Dev::Block(_) | Dev::P9(_) => 1,
-            Dev::Net(_) => 2,
+            Dev::Block(dev) => dev.queues.len() as u16,
+            Dev::Device(dev) => dev.num_queues(),
+            Dev::Net(dev) => dev.num_queues(),
         }
     }
 
@@ -80,7 +99,7 @@ impl Dev {
         match self {
             Dev::Block(dev) => dev.device_feature_word(select),
             Dev::Net(dev) => dev.device_feature_word(select),
-            Dev::P9(dev) => dev.device_feature_word(select),
+            Dev::Device(dev) => dev.device_feature_word(select),
         }
     }
 
@@ -88,7 +107,7 @@ impl Dev {
         match self {
             Dev::Block(dev) => dev.driver_feature_word(select),
             Dev::Net(dev) => dev.driver_feature_word(select),
-            Dev::P9(dev) => dev.driver_feature_word(select),
+            Dev::Device(dev) => dev.driver_feature_word(select),
         }
     }
 
@@ -96,7 +115,7 @@ impl Dev {
         match self {
             Dev::Block(dev) => dev.set_driver_feature_word(select, word),
             Dev::Net(dev) => dev.set_driver_feature_word(select, word),
-            Dev::P9(dev) => dev.set_driver_feature_word(select, word),
+            Dev::Device(dev) => dev.set_driver_feature_word(select, word),
         }
     }
 
@@ -110,7 +129,7 @@ impl Dev {
         match self {
             Dev::Block(dev) => dev.status(),
             Dev::Net(dev) => dev.status(),
-            Dev::P9(dev) => dev.status(),
+            Dev::Device(dev) => dev.status(),
         }
     }
 
@@ -118,7 +137,7 @@ impl Dev {
         match self {
             Dev::Block(dev) => dev.set_status(status),
             Dev::Net(dev) => dev.set_status(status),
-            Dev::P9(dev) => dev.set_status(status),
+            Dev::Device(dev) => dev.set_status(status),
         }
     }
 
@@ -126,62 +145,70 @@ impl Dev {
         match self {
             Dev::Block(dev) => dev.read_config(offset, size),
             Dev::Net(dev) => dev.read_config(offset, size),
-            Dev::P9(dev) => dev.read_config(offset, size),
+            Dev::Device(dev) => dev.read_config(offset, size),
         }
     }
 
     fn queue(&self, sel: u16) -> Option<VirtQueue> {
         match self {
-            Dev::Block(dev) if sel == 0 => Some(dev.queue),
-            Dev::P9(dev) if sel == 0 => Some(*dev.queue()),
+            Dev::Block(dev) => dev.queues.get(usize::from(sel)).copied(),
+            Dev::Device(dev) => dev.queue(sel).copied(),
             Dev::Net(dev) => dev.queue(sel),
-            _ => None,
         }
     }
 
     fn update_queue(&mut self, sel: u16, update: impl FnOnce(&mut VirtQueue)) {
         match self {
-            Dev::Block(dev) if sel == 0 => update(&mut dev.queue),
-            Dev::P9(dev) if sel == 0 => update(dev.queue_mut()),
+            Dev::Block(dev) => {
+                if let Some(queue) = dev.queues.get_mut(usize::from(sel)) {
+                    update(queue);
+                }
+            }
+            Dev::Device(dev) => {
+                if let Some(q) = dev.queue_mut(sel) {
+                    update(q);
+                }
+            }
             Dev::Net(dev) => dev.update_queue(sel, update),
-            _ => {}
         }
     }
 
     fn set_ready_low(&mut self, sel: u16, byte: u8) {
         let ready = byte & 1 == 1;
         match self {
-            Dev::Block(dev) if sel == 0 => dev.queue.ready = ready,
-            Dev::P9(dev) if sel == 0 => dev.set_queue_ready(ready),
+            Dev::Block(dev) => {
+                if let Some(queue) = dev.queues.get_mut(usize::from(sel)) {
+                    queue.ready = ready;
+                }
+            }
+            Dev::Device(dev) => dev.set_queue_ready(sel, ready),
             Dev::Net(dev) => dev.set_ready_low(sel, ready),
-            _ => {}
         }
     }
 
-    fn set_bus_master(&self, enabled: bool) {
-        if let Dev::Net(dev) = self {
-            dev.set_bus_master(enabled);
-        }
+    fn set_bus_master(&mut self, enabled: bool) {
+        match self { Dev::Net(dev) => dev.set_bus_master(enabled), Dev::Device(dev) => dev.set_bus_master(enabled), Dev::Block(dev) => dev.bus_master = enabled }
     }
 
     fn notify(&mut self, queue: u16) -> (bool, Option<TxSubmit>) {
         match self {
-            Dev::Block(dev) => (queue == 0 && dev.process_queue(), None),
-            Dev::P9(dev) => (queue == 0 && dev.process_queue(), None),
+            Dev::Block(dev) => (dev.process_queue(usize::from(queue)), None),
+            Dev::Device(dev) => (dev.process_queue(queue), None),
             Dev::Net(dev) => dev.notify(queue),
         }
     }
 
-    fn take_irq_pending(&self) -> bool {
+    fn take_irq_pending(&mut self) -> bool {
         match self {
-            Dev::Block(_) | Dev::P9(_) => false,
+            Dev::Block(dev) => dev.complete_async(),
+            Dev::Device(dev) => dev.take_irq_pending(),
             Dev::Net(dev) => dev.take_irq_pending(),
         }
     }
 
     fn consume_config_isr(&mut self) -> bool {
         match self {
-            Dev::P9(dev) => dev.consume_config_isr(),
+            Dev::Device(dev) => dev.consume_config_isr(),
             Dev::Block(_) | Dev::Net(_) => false,
         }
     }
@@ -213,8 +240,8 @@ impl VirtioPciTransport {
             0x1042,
             0x01,
             0x00,
-            2,
-            DEVCFG_LEN as u32,
+            SUBSYSTEM_VIRTIO10,
+            BLOCK_CONFIG_LEN,
             Dev::Block(block),
         )
     }
@@ -227,13 +254,13 @@ impl VirtioPciTransport {
             0x1041,
             0x02,
             0x00,
-            1,
-            DEVCFG_LEN as u32,
+            SUBSYSTEM_VIRTIO10,
+            NET_CONFIG_LEN,
             Dev::Net(net),
         )
     }
 
-    pub(crate) fn new_p9(dev: u8, gsi: u32, bar: u32, device: Box<dyn VirtioPciDev>) -> Self {
+    pub(crate) fn from_device(dev: u8, gsi: u32, bar: u32, device: Box<dyn VirtioPciDev>) -> Self {
         let ident = device.pci_ident();
         Self::build(
             dev,
@@ -244,7 +271,7 @@ impl VirtioPciTransport {
             ident.subclass,
             ident.subsystem_id,
             ident.config_len,
-            Dev::P9(device),
+            Dev::Device(device),
         )
     }
 
@@ -289,15 +316,16 @@ impl VirtioPciTransport {
         ((u32::from(self.dev_no) << 16), self.gsi)
     }
 
-    /// Memory decode is off until the guest sets the command bit. The address
-    /// has to sit in the 32-bit PCI hole; a BAR over RAM is not claimed here.
+    /// Memory decode is off until the guest sets the command bit. OVMF programs
+    /// the BAR inside `[PCI_MMIO_LOW, PCI_HOLE_END)`. A value under 2 GiB is
+    /// left to RAM and is not claimed here.
     pub(crate) fn mapped_base(&self) -> Option<u64> {
         if self.command & CMD_MEM == 0 {
             return None;
         }
         let base = u64::from(self.bar_raw & BAR_MASK);
         let end = base.checked_add(VIRTIO_BAR_SIZE)?;
-        if base < PCI_HOLE_START || end > PCI_HOLE_END {
+        if base < PCI_MMIO_LOW || end > PCI_HOLE_END {
             return None;
         }
         Some(base)
@@ -339,6 +367,9 @@ impl VirtioPciTransport {
         // Publish before any later queue walk. The RX thread reads this
         // without taking PciHost.
         self.publish_bus_master();
+        if let Dev::Block(block) = &mut self.dev {
+            if block.complete_async() { self.isr |= 1; }
+        }
         self.irq_delta(before)
     }
 
@@ -371,6 +402,10 @@ impl VirtioPciTransport {
         let mut tx = None;
         if fits(offset, size, 0, COMMON_LEN) {
             self.write_common(offset as usize, data, size);
+        } else if fits(offset, size, DEVCFG_OFF, self.config_len) {
+            if let Dev::Device(device) = &mut self.dev {
+                device.write_config((offset - DEVCFG_OFF) as usize, size, data);
+            }
         } else if offset == NOTIFY_OFF && matches!(size, 1 | 2 | 4) {
             // Bus-master clear: drop the notify and do not touch guest memory.
             if self.command & CMD_MASTER != 0 {
@@ -393,34 +428,65 @@ impl VirtioPciTransport {
         (self.irq_delta(before), tx)
     }
 
-    fn publish_bus_master(&self) {
+    fn publish_bus_master(&mut self) {
         self.dev.set_bus_master(self.command & CMD_MASTER != 0);
     }
 
-    pub(crate) fn set_irq_hook(&self, hook: NetIrqHook) {
-        if let Dev::Net(net) = &self.dev {
-            net.set_irq_hook(hook);
+    pub(crate) fn set_irq_hook(&mut self, hook: NetIrqHook) {
+        match &mut self.dev {
+            Dev::Net(net) => net.set_irq_hook(hook),
+            Dev::Block(block) => block.enable_worker(hook),
+            _ => {}
         }
     }
 
     /// RX publishes used buffers off the vCPU thread. Fold that into ISR here,
     /// under the same lock as the guest's ISR read.
-    pub(crate) fn latch_irq(&mut self) -> Vec<PciIrq> {
-        let Dev::Net(net) = &self.dev else {
-            return Vec::new();
-        };
-        if !net.take_irq_pending() {
-            return Vec::new();
-        }
+    pub(crate) fn console_input(&mut self, data: &[u8], size: Option<(u16,u16)>) -> (bool,Vec<PciIrq>) {
         let before = self.electrical_high();
-        self.isr |= 1;
+        let mut accepted = false;
+        if let Dev::Device(dev) = &mut self.dev {
+            if let Some((cols,rows)) = size {
+                if dev.resize_console(cols,rows) { self.isr |= 2; }
+            }
+            if self.command & CMD_MASTER != 0 && !data.is_empty() {
+                let (consumed, irq) = dev.console_input(data);
+                accepted = consumed;
+                if irq { self.isr |= 1; }
+                if dev.consume_config_isr() { self.isr |= 2; }
+            }
+        }
+        (accepted,self.irq_delta(before))
+    }
+    pub(crate) fn host_input(&mut self, event: super::input::HostEvent) -> Vec<PciIrq> {
+        let before = self.electrical_high();
+        if self.command & CMD_MASTER != 0 {
+            if let Dev::Device(device) = &mut self.dev {
+                if device.host_input(event) { self.isr |= 1; }
+                if device.consume_config_isr() { self.isr |= 2; }
+            }
+        }
+        self.irq_delta(before)
+    }
+
+    pub(crate) fn signal_config_change(&mut self) -> Vec<PciIrq> {
+        let before = self.electrical_high();
+        self.isr |= 2;
+        self.irq_delta(before)
+    }
+
+    pub(crate) fn latch_irq(&mut self) -> Vec<PciIrq> {
+        let before = self.electrical_high();
+        if self.dev.take_irq_pending() { self.isr |= 1; }
+        if self.dev.consume_config_isr() { self.isr |= 2; }
         self.irq_delta(before)
     }
 
     pub(crate) fn take_worker(&mut self) -> Option<JoinHandle<()>> {
         match &mut self.dev {
             Dev::Net(net) => net.take_worker(),
-            Dev::Block(_) | Dev::P9(_) => None,
+            Dev::Block(block) => block.take_worker(),
+            Dev::Device(_) => None,
         }
     }
 
@@ -491,6 +557,7 @@ impl VirtioPciTransport {
                 .driver_feature_word(self.drv_feat_sel)
                 .to_le_bytes(),
         );
+        if let Dev::Device(device) = &self.dev { raw[0x15] = device.config_generation(); }
         raw[0x10..0x12].copy_from_slice(&0xffffu16.to_le_bytes());
         raw[0x12..0x14].copy_from_slice(&self.dev.num_queues().to_le_bytes());
         raw[0x14] = self.dev.status() as u8;
@@ -615,6 +682,10 @@ fn config_template(
     // Vendor-specific caps only. No MSI (0x05) and no MSI-X (0x11).
     write_cap(&mut cfg, 0x40, 0x50, 16, 1, 0x0000, COMMON_LEN as u32, None);
     write_cap(&mut cfg, 0x50, 0x64, 20, 2, NOTIFY_OFF as u32, 2, Some(0));
+    if config_len == 0 {
+        write_cap(&mut cfg, 0x64, 0, 16, 3, ISR_OFF as u32, 1, None);
+        return cfg;
+    }
     write_cap(&mut cfg, 0x64, 0x74, 16, 3, ISR_OFF as u32, 1, None);
     write_cap(
         &mut cfg,

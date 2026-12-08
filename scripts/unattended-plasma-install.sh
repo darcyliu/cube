@@ -5,11 +5,11 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
-VMM_BINARY=${VMM_BINARY:-$REPO_DIR/target/debug/vmm}
+VMM_BINARY=${VMM_BINARY:-$REPO_DIR/target/debug/cube}
 
 if [[ ${1:-} == "--help" || ${1:-} == "-h" ]]; then
     cat <<EOF
-Usage: $0 --iso FREEBSD-ARM64-DISC1.ISO [CHECK_INSTALL_OPTIONS]
+Usage: $0 --iso FREEBSD-AMD64-DISC1.ISO [CHECK_INSTALL_OPTIONS]
 
 Creates a fresh FreeBSD UFS disk, installs Plasma 6 with SDDM and the VMM
 SCFB/input configuration, verifies it across a reboot, and retains the VM.
@@ -43,7 +43,7 @@ for argument in "$@"; do
 done
 
 if [[ $has_iso != true ]]; then
-    echo "[Error] --iso FREEBSD-ARM64-DISC1.ISO is required." >&2
+    echo "[Error] --iso FREEBSD-AMD64-DISC1.ISO is required." >&2
     exit 2
 fi
 if [[ ! -x $VMM_BINARY ]]; then

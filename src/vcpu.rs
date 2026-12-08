@@ -2,7 +2,7 @@
 //! A vCPU waiting for SIPI sits on a condvar: it is outside `hv_vcpu_run`,
 //! so `hv_vcpu_interrupt` cannot wake it.
 
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -21,10 +21,11 @@ use vmm::x86::{
 use crate::hypervisor::*;
 use crate::machine::Machine;
 
-const MAX_EXITS: u64 = 100_000;
-/// OVMF polls the PM timer. Payload smokes exit through Ctrl-] well under the smaller cap.
-const MAX_EXITS_FIRMWARE: u64 = 20_000_000;
 const CR_MASK: u64 = 0xffff_ffff;
+/// CR4.VMXE stays host-owned. Every other bit is guest-owned so `mov %cr4`
+/// that changes PGE runs in non-root and flushes global TLB entries.
+/// A vmwrite of guest CR4 does not.
+const CR4_MASK: u64 = 1 << 13;
 /// ET | NE. Real mode keeps PE and PG clear; VMX still requires these.
 const CR0_REAL: u64 = (1 << 4) | (1 << 5);
 const REAL_CODE_AR: u64 = 0x009b;
@@ -35,7 +36,6 @@ const PREEMPT_UNKNOWN: i8 = 0;
 const PREEMPT_OK: i8 = 1;
 const PREEMPT_NO: i8 = -1;
 static PREEMPT: AtomicI8 = AtomicI8::new(PREEMPT_UNKNOWN);
-
 #[derive(Clone, Copy)]
 pub enum Entry {
     Payload { cr3: u64 },
@@ -64,6 +64,9 @@ struct Boot {
     phase: Phase,
     vector: Option<u8>,
     stop: bool,
+    /// INIT arrived while this AP was running. The vCPU thread leaves the
+    /// run loop and waits for the SIPI that follows.
+    reinit: bool,
 }
 
 /// Pending kick flag. `lock` is held across `hv_vcpu_interrupt` and destroy.
@@ -73,6 +76,8 @@ pub struct Kick {
     ready: AtomicBool,
     pending: AtomicBool,
     in_run: AtomicBool,
+    /// BSP stays in the run loop across INIT. An AP parks again.
+    repark: bool,
     lock: Mutex<()>,
     boot: Mutex<Boot>,
     cv: Condvar,
@@ -80,24 +85,26 @@ pub struct Kick {
 
 impl Kick {
     pub fn bsp() -> Self {
-        Self::with_phase(Phase::Running)
+        Self::with_phase(Phase::Running, false)
     }
 
     pub fn ap() -> Self {
-        Self::with_phase(Phase::WaitInit)
+        Self::with_phase(Phase::WaitInit, true)
     }
 
-    fn with_phase(phase: Phase) -> Self {
+    fn with_phase(phase: Phase, repark: bool) -> Self {
         Self {
             vcpu: AtomicU32::new(0),
             ready: AtomicBool::new(false),
             pending: AtomicBool::new(false),
             in_run: AtomicBool::new(false),
+            repark,
             lock: Mutex::new(()),
             boot: Mutex::new(Boot {
                 phase,
                 vector: None,
                 stop: false,
+                reinit: false,
             }),
             cv: Condvar::new(),
         }
@@ -134,23 +141,51 @@ impl Kick {
         }
     }
 
-    /// INIT moves WaitInit/WaitSipi to WaitSipi. A running vCPU is left running.
-    pub fn init_ipi(&self) {
-        let mut boot = self.boot.lock().unwrap();
-        if boot.phase != Phase::Running {
-            boot.phase = Phase::WaitSipi;
+    /// INIT moves WaitInit/WaitSipi to WaitSipi. A running AP drops back to
+    /// WaitSipi and is kicked out of `hv_vcpu_run`; the BSP is left running.
+    /// Returns true when a running AP was re-parked.
+    pub fn init_ipi(&self) -> bool {
+        let reparked = {
+            let mut boot = self.boot.lock().unwrap();
+            if boot.phase == Phase::Running {
+                if !self.repark {
+                    return false;
+                }
+                boot.phase = Phase::WaitSipi;
+                boot.vector = None;
+                boot.reinit = true;
+                true
+            } else {
+                boot.phase = Phase::WaitSipi;
+                false
+            }
+        };
+        if reparked {
+            // `signal` takes `boot`. The guard above is already dropped.
+            self.signal();
         }
+        reparked
     }
 
-    /// Only the first SIPI after INIT starts the application processor.
-    pub fn sipi(&self, vector: u8) {
+    /// SIPI after INIT starts the application processor. A second SIPI while
+    /// it is already running is ignored. Returns true when the vector was latched.
+    pub fn sipi(&self, vector: u8) -> bool {
         let mut boot = self.boot.lock().unwrap();
         if boot.phase != Phase::WaitSipi {
-            return;
+            return false;
         }
         boot.phase = Phase::Running;
         boot.vector = Some(vector);
         self.cv.notify_all();
+        true
+    }
+
+    /// One-shot. The AP thread calls this at the top of the run loop.
+    fn take_reinit(&self) -> bool {
+        let mut boot = self.boot.lock().unwrap();
+        let was = boot.reinit;
+        boot.reinit = false;
+        was
     }
 
     pub fn request_stop(&self) {
@@ -329,40 +364,49 @@ fn setup_and_loop(
     timers: &mut TimerJoin,
 ) -> Result<(), String> {
     let cpu_based = write_controls(id)?;
-    match entry {
+    let cr3 = match entry {
         Entry::Payload { cr3 } => {
             if cpu == 0 {
                 plant_long_mode(id, cr3)?;
             }
             map_apic(id);
-            if cpu != 0 {
-                let Some(vector) = kick.wait_for_sipi() else {
-                    return Ok(());
-                };
-                plant_real_mode(id, cr3, vector)?;
-            }
+            cr3
         }
         Entry::Firmware => {
             if cpu == 0 {
                 plant_firmware(id)?;
             }
             map_apic(id);
-            if cpu != 0 {
-                let Some(vector) = kick.wait_for_sipi() else {
-                    return Ok(());
-                };
-                plant_real_mode(id, 0, vector)?;
-            }
+            0
+        }
+    };
+    if cpu == 0 {
+        return run_loop(cpu, id, kick, machine, cpu_based, watch, timers).map(|_| ());
+    }
+    // OVMF wakes an AP from PEI, then INIT-SIPI again from DXE. Each INIT
+    // has to drop the AP out of long mode before the next SIPI.
+    loop {
+        let Some(vector) = kick.wait_for_sipi() else {
+            return Ok(());
+        };
+        plant_real_mode(id, cr3, vector)?;
+        if run_loop(cpu, id, kick, machine, cpu_based, watch, timers)? == LoopExit::Stop {
+            return Ok(());
         }
     }
-    run_loop(cpu, id, kick, machine, cpu_based, watch, timers)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopExit {
+    Stop,
+    Reinit,
 }
 
 fn map_apic(id: hv_vcpuid_t) {
     let rc = unsafe { hv_vmx_vcpu_set_apic_address(id, LAPIC_MMIO) };
     if rc != HV_SUCCESS {
         host_log(format_args!(
-            "[VMM] hv_vmx_vcpu_set_apic_address: {} (EPT path)",
+            "[Cube] hv_vmx_vcpu_set_apic_address: {} (EPT path)",
             HvError(rc)
         ));
         let _ = std::io::Write::flush(&mut std::io::stderr());
@@ -406,14 +450,20 @@ fn write_controls(id: hv_vcpuid_t) -> Result<u64, String> {
         ));
     }
 
-    let cpu2 = x86::vmx_cap_control(cpu2_cap, CPU_BASED2_EPT | CPU_BASED2_UNRESTRICTED);
-    let need2 = CPU_BASED2_EPT | CPU_BASED2_UNRESTRICTED;
+    // INVPCID lets FreeBSD flush global TLB entries without toggling CR4.PGE.
+    // That toggle retires in non-root and then the next instruction fetch sticks.
+    let cpu2 = x86::vmx_cap_control(
+        cpu2_cap,
+        CPU_BASED2_EPT | CPU_BASED2_UNRESTRICTED | CPU_BASED2_INVPCID,
+    );
+    let need2 = CPU_BASED2_EPT | CPU_BASED2_UNRESTRICTED | CPU_BASED2_INVPCID;
     if cpu2 & need2 != need2 {
         return Err(format!(
-            "EPT and unrestricted guest are required: got {cpu2:#x} cap {cpu2_cap:#x}"
+            "EPT, unrestricted guest, and INVPCID are required: got {cpu2:#x} cap {cpu2_cap:#x}"
         ));
     }
     wvmcs(id, VMCS_CTRL_CPU_BASED2, cpu2)?;
+    host_log(format_args!("[Cube] proc-based2 {cpu2:#x}"));
     wvmcs(id, VMCS_CTRL_CPU_BASED, cpu)?;
     if cpu & CPU_BASED_TPR_SHADOW != 0 {
         // The virtual-APIC address shares the EPT slot on 10.15, so only the
@@ -447,7 +497,7 @@ fn write_controls(id: hv_vcpuid_t) -> Result<u64, String> {
     wvmcs(id, VMCS_CTRL_EXC_BITMAP, 0)?;
     wvmcs(id, VMCS_CTRL_CR3_COUNT, 0)?;
     wvmcs(id, VMCS_CTRL_CR0_MASK, CR_MASK)?;
-    wvmcs(id, VMCS_CTRL_CR4_MASK, CR_MASK)?;
+    wvmcs(id, VMCS_CTRL_CR4_MASK, CR4_MASK)?;
     // A zero preemption-timer value exits at once. `hv_vcpu_run` has no deadline.
     wvmcs(id, VMCS_GUEST_VMX_TIMER_VALUE, u64::MAX)?;
     Ok(cpu)
@@ -520,7 +570,7 @@ fn plant_long_mode(id: hv_vcpuid_t, cr3: u64) -> Result<(), String> {
 
     let (cr0, cr0_shadow) = x86::publish_cr(CR0_LONG_MODE);
     let (cr4_visible, cr4_shadow) = x86::publish_cr(CR4_LONG_MODE);
-    // Hardware CR4.VMXE must be 1 in VMX non-root. The all-ones mask hides it.
+    // Hardware CR4.VMXE must be 1 in VMX non-root. CR4_MASK hides that bit.
     let cr4 = cr4_visible | (1 << 13);
     wreg(id, HV_X86_CR0, cr0)?;
     wreg(id, HV_X86_CR3, cr3)?;
@@ -541,7 +591,7 @@ fn plant_long_mode(id: hv_vcpuid_t, cr3: u64) -> Result<(), String> {
     wvmcs(id, VMCS_GUEST_RFLAGS, 2)?;
     wvmcs(id, VMCS_GUEST_DR7, 0x400)?;
     wvmcs(id, VMCS_GUEST_IA32_EFER, EFER_LONG_MODE)?;
-    enable_kernel_gs(id)?;
+    enable_native_msrs(id)?;
     wvmcs(id, VMCS_GUEST_INTERRUPTIBILITY, 0)?;
     wvmcs(id, VMCS_GUEST_DEBUG_EXC, 0)?;
     wvmcs(id, VMCS_GUEST_ACTIVITY_STATE, ACTIVITY_ACTIVE)?;
@@ -637,17 +687,104 @@ fn plant_real_mode(id: hv_vcpuid_t, cr3: u64, vector: u8) -> Result<(), String> 
     wvmcs(id, VMCS_GUEST_RSP, 0)?;
     wvmcs(id, VMCS_GUEST_RFLAGS, 2)?;
     wvmcs(id, VMCS_GUEST_DR7, 0x400)?;
-    enable_kernel_gs(id)?;
+    enable_native_msrs(id)?;
     wvmcs(id, VMCS_GUEST_INTERRUPTIBILITY, 0)?;
     wvmcs(id, VMCS_GUEST_DEBUG_EXC, 0)?;
     wvmcs(id, VMCS_GUEST_ACTIVITY_STATE, ACTIVITY_ACTIVE)?;
     Ok(())
 }
 
-fn enable_kernel_gs(id: hv_vcpuid_t) -> Result<(), String> {
-    // 10.15 rejects VM entry when EFER.LMA is set unless this MSR is native.
-    check_hv(unsafe { hv_vcpu_enable_native_msr(id, IA32_KERNEL_GS_BASE, true) })
-        .map_err(|e| format!("hv_vcpu_enable_native_msr(KERNEL_GS_BASE): {e}"))
+/// `VMM_SAMPLE=1` kicks each vCPU once a second. Log where the guest is,
+/// at most once a second, so a pause loop still shows a RIP.
+fn log_sample(cpu: usize, id: hv_vcpuid_t, space: &GuestSpace, hist: &[u64; 66]) {
+    if std::env::var_os("VMM_SAMPLE").is_none() {
+        return;
+    }
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+    if cpu >= LAST.len() {
+        return;
+    }
+    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let prev = LAST[cpu].load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 1000 {
+        return;
+    }
+    LAST[cpu].store(now, Ordering::Relaxed);
+    let rip = read_reg(id, HV_X86_RIP).unwrap_or(0);
+    let vrip = read_vmcs(id, VMCS_GUEST_RIP).unwrap_or(0);
+    let rsp = read_reg(id, HV_X86_RSP).unwrap_or(0);
+    let cr0 = read_reg(id, HV_X86_CR0).unwrap_or(0);
+    let cr3 = read_reg(id, HV_X86_CR3).unwrap_or(0);
+    let rflags = read_reg(id, HV_X86_RFLAGS).unwrap_or(0);
+    let cs = read_vmcs(id, VMCS_GUEST_CS).unwrap_or(0);
+    let efer = read_vmcs(id, VMCS_GUEST_IA32_EFER).unwrap_or(0);
+    let reason = read_vmcs(id, VMCS_RO_EXIT_REASON).unwrap_or(0);
+    let qual = read_vmcs(id, VMCS_RO_EXIT_QUALIFIC).unwrap_or(0);
+    let rax = read_reg(id, HV_X86_RAX).unwrap_or(0);
+    let rdx = read_reg(id, HV_X86_RDX).unwrap_or(0);
+    let rcx = read_reg(id, HV_X86_RCX).unwrap_or(0);
+    let cr4 = read_vmcs(id, VMCS_GUEST_CR4).unwrap_or(0);
+    let cr4s = read_vmcs(id, VMCS_CTRL_CR4_SHADOW).unwrap_or(0);
+    let intr = read_vmcs(id, VMCS_GUEST_INTERRUPTIBILITY).unwrap_or(0);
+    let act = read_vmcs(id, VMCS_GUEST_ACTIVITY_STATE).unwrap_or(0);
+    // smp_rendezvous_action's waiters[4] then the ncpus word the spin compares.
+    let slot = |addr: u64, size: usize| match read_guest_bytes(id, space, addr, size) {
+        Ok(value) => format!("{value:#x}"),
+        Err(err) => err,
+    };
+    let w01 = slot(0xffff_ffff_81be_46a0, 8);
+    let w23 = slot(0xffff_ffff_81be_46a8, 8);
+    let ncpus = slot(0xffff_ffff_81be_46b0, 4);
+    let ret = slot(rsp, 8);
+    let gpa = match linear_gpa(id, space, 0xffff_ffff_81be_46a0) {
+        Ok(value) => format!("{value:#x}"),
+        Err(err) => err,
+    };
+    let insn = slot(rip, 8);
+    let mut exec_ns = 0u64;
+    unsafe {
+        let _ = hv_vcpu_get_exec_time(id, &mut exec_ns);
+    }
+    let ss = read_vmcs(id, VMCS_GUEST_SS).unwrap_or(0);
+    let idt = read_vmcs(id, VMCS_RO_IDT_VECTOR_INFO).unwrap_or(0);
+    let mut top: Vec<_> = hist
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let summary: Vec<_> = top
+        .iter()
+        .take(4)
+        .map(|(reason, count)| format!("{reason}:{count}"))
+        .collect();
+    host_log(format_args!(
+        "[Cube] sample cpu={cpu} rip={rip:#x} vrip={vrip:#x} insn={insn} exec_ns={exec_ns} rsp={rsp:#x} ret={ret} rax={rax:#x} rdx={rdx:#x} rcx={rcx:#x} cs={cs:#x} ss={ss:#x} cr0={cr0:#x} cr3={cr3:#x} cr4={cr4:#x} cr4s={cr4s:#x} rflags={rflags:#x} efer={efer:#x} intr={intr:#x} act={act} idt={idt:#x} reason={reason:#x} qual={qual:#x} gpa={gpa} w01={w01} w23={w23} ncpus={ncpus} hist {}",
+        summary.join(" ")
+    ));
+}
+
+fn enable_native_msrs(id: hv_vcpuid_t) -> Result<(), String> {
+    // 10.15 AppleHV `validate_msr_config` makes `hv_vcpu_run` return HV_ERROR
+    // before VMRESUME unless these are native: KERNEL_GS_BASE when EFER.LMA
+    // is set, and STAR, LSTAR, and SFMASK when EFER.SCE is set. CSTAR is not
+    // checked, but FreeBSD writes it in that same block, before the PCB
+    // exists. Enabling an MSR that is already native is idempotent.
+    for (msr, name) in [
+        (IA32_KERNEL_GS_BASE, "KERNEL_GS_BASE"),
+        (IA32_STAR, "STAR"),
+        (IA32_LSTAR, "LSTAR"),
+        (IA32_CSTAR, "CSTAR"),
+        (IA32_SFMASK, "SFMASK"),
+    ] {
+        check_hv(unsafe { hv_vcpu_enable_native_msr(id, msr, true) })
+            .map_err(|e| format!("hv_vcpu_enable_native_msr({name}): {e}"))?;
+    }
+    Ok(())
 }
 
 /// Real-mode reset at `0xFFFFFFF0`. No payload page tables.
@@ -746,8 +883,8 @@ fn plant_firmware(id: hv_vcpuid_t) -> Result<(), String> {
     wvmcs(id, VMCS_GUEST_RSP, 0)?;
     wvmcs(id, VMCS_GUEST_RFLAGS, 2)?;
     wvmcs(id, VMCS_GUEST_DR7, 0x400)?;
-    // Native KERNEL_GS_BASE before any later LMA entry.
-    enable_kernel_gs(id)?;
+    // Native KERNEL_GS_BASE and the syscall MSRs before any later LMA/SCE entry.
+    enable_native_msrs(id)?;
     wvmcs(id, VMCS_GUEST_INTERRUPTIBILITY, 0)?;
     wvmcs(id, VMCS_GUEST_DEBUG_EXC, 0)?;
     wvmcs(id, VMCS_GUEST_ACTIVITY_STATE, ACTIVITY_ACTIVE)?;
@@ -762,17 +899,12 @@ fn run_loop(
     cpu_based: u64,
     watch: &Arc<TimerWatch>,
     timers: &mut TimerJoin,
-) -> Result<(), String> {
+) -> Result<LoopExit, String> {
     let trace = std::env::var_os("VMM_TRACE_EXITS").is_some_and(|v| v == "1");
-    let max_exits = if machine.firmware {
-        MAX_EXITS_FIRMWARE
-    } else {
-        MAX_EXITS
-    };
     let mut hist = [0u64; 66];
-    let mut exits = 0u64;
     let mut want_hlt = false;
     let mut logged_irq = false;
+    let mut logged_kick = false;
     let mut logged_init = false;
     let mut timer_exit = false;
     let mut ept_retry: Option<(u64, u64)> = None;
@@ -794,11 +926,11 @@ fn run_loop(
     }
 
     loop {
-        if exits > max_exits {
-            return Err(format!("stopped after {exits} VM exits"));
-        }
         if vmm::terminal::shutdown_requested() && !want_hlt {
             break;
+        }
+        if cpu != 0 && kick.take_reinit() {
+            return Ok(LoopExit::Reinit);
         }
         if watch.due.swap(false, Ordering::AcqRel) || timer_exit {
             machine.expire_timer(cpu);
@@ -904,11 +1036,13 @@ fn run_loop(
                     if deliver_exc {
                         inject = None;
                     }
+                    if activity == ACTIVITY_ACTIVE {
+                        want_hlt = false;
+                    }
                     exit
                 }
             }
         };
-        exits += 1;
 
         let raw_basic = exit.basic;
         let entry_failure = exit.entry_failure;
@@ -929,18 +1063,20 @@ fn run_loop(
         } else {
             reinject = None;
         }
-
         if trace {
             let rip = read_reg(id, HV_X86_RIP).unwrap_or(0);
             host_log(format_args!(
-                "[VMM] exit reason {raw_basic} failure={entry_failure} rip={rip:#x}"
+                "[Cube] exit reason {raw_basic} failure={entry_failure} rip={rip:#x}"
             ));
         }
 
         let kicked = kick.take();
         if kicked {
-            host_log(format_args!("[VMM] kick exit reason: {raw_basic}"));
-            let _ = std::io::Write::flush(&mut std::io::stderr());
+            if !logged_kick {
+                host_log(format_args!("[Cube] kick exit reason: {raw_basic}"));
+                logged_kick = true;
+            }
+            log_sample(cpu, id, &machine.space, &hist);
         }
 
         if entry_failure || raw_basic == VMX_REASON_VMENTRY_GUEST {
@@ -980,7 +1116,7 @@ fn run_loop(
             }
             VMX_REASON_INIT | VMX_REASON_SIPI => {
                 if !logged_init {
-                    host_log(format_args!("[VMM] INIT/SIPI exit {raw_basic}; ignored"));
+                    host_log(format_args!("[Cube] INIT/SIPI exit {raw_basic}; ignored"));
                     logged_init = true;
                 }
                 if was_hlt {
@@ -999,7 +1135,7 @@ fn run_loop(
             VMX_REASON_IRQ => {
                 if !logged_irq {
                     host_log(format_args!(
-                        "[VMM] external interrupt exit reason {raw_basic}; re-enter"
+                        "[Cube] external interrupt exit reason {raw_basic}; re-enter"
                     ));
                     logged_irq = true;
                 }
@@ -1049,9 +1185,9 @@ fn run_loop(
                 parts.push(format!("{reason}:{count}"));
             }
         }
-        host_log(format_args!("[VMM] exit histogram {}", parts.join(" ")));
+        host_log(format_args!("[Cube] exit histogram {}", parts.join(" ")));
     }
-    Ok(())
+    Ok(LoopExit::Stop)
 }
 
 fn probe_preemption(id: hv_vcpuid_t) -> Result<Option<ExitInfo>, String> {
@@ -1060,7 +1196,7 @@ fn probe_preemption(id: hv_vcpuid_t) -> Result<Option<ExitInfo>, String> {
     if rc == HV_UNSUPPORTED {
         PREEMPT.store(PREEMPT_NO, Ordering::Release);
         host_log(format_args!(
-            "[VMM] hv_vcpu_run_until: HV_UNSUPPORTED, timer thread fallback"
+            "[Cube] hv_vcpu_run_until: HV_UNSUPPORTED, timer thread fallback"
         ));
         let _ = std::io::Write::flush(&mut std::io::stderr());
         // A failed probe can leave the preemption timer at 0, which storms reason 52.
@@ -1074,14 +1210,14 @@ fn probe_preemption(id: hv_vcpuid_t) -> Result<Option<ExitInfo>, String> {
     let rip = read_reg(id, HV_X86_RIP)?;
     if exit.basic == VMX_REASON_VMX_TIMER && rip == rip_before {
         PREEMPT.store(PREEMPT_OK, Ordering::Release);
-        host_log(format_args!("[VMM] hv_vcpu_run_until: ok"));
+        host_log(format_args!("[Cube] hv_vcpu_run_until: ok"));
         let _ = std::io::Write::flush(&mut std::io::stderr());
         wvmcs(id, VMCS_GUEST_VMX_TIMER_VALUE, u64::MAX)?;
         return Ok(None);
     }
     PREEMPT.store(PREEMPT_OK, Ordering::Release);
     host_log(format_args!(
-        "[VMM] hv_vcpu_run_until: ok exit {} rip {rip:#x}",
+        "[Cube] hv_vcpu_run_until: ok exit {} rip {rip:#x}",
         exit.basic
     ));
     let _ = std::io::Write::flush(&mut std::io::stderr());
@@ -1137,9 +1273,10 @@ fn exec_guest(
     if rc != HV_SUCCESS {
         let reason = read_vmcs(id, VMCS_RO_EXIT_REASON).unwrap_or(0);
         return Err(format!(
-            "hv_vcpu_run: {} exit_reason={reason:#x} ({})",
+            "hv_vcpu_run: {} exit_reason={reason:#x} ({}){}",
             HvError(rc),
-            dump_guest(id)
+            dump_guest(id),
+            entry_failure_report(id)
         ));
     }
     read_exit(id, remain.is_some()).map(Some)
@@ -1148,7 +1285,7 @@ fn exec_guest(
 fn note_unsupported() {
     if PREEMPT.swap(PREEMPT_NO, Ordering::Release) != PREEMPT_NO {
         host_log(format_args!(
-            "[VMM] hv_vcpu_run_until: HV_UNSUPPORTED, timer thread fallback"
+            "[Cube] hv_vcpu_run_until: HV_UNSUPPORTED, timer thread fallback"
         ));
         let _ = std::io::Write::flush(&mut std::io::stderr());
     }
@@ -1191,8 +1328,7 @@ fn handle_ept(
 ) -> Result<(), String> {
     let gpa = read_vmcs(id, VMCS_GUEST_PHYSICAL_ADDRESS)?;
     let qual = read_vmcs(id, VMCS_RO_EXIT_QUALIFIC)?;
-    let ram = machine.space.ram().size() as u64;
-    if gpa < ram {
+    if machine.space.ram().checked_offset(gpa, 1).is_ok() {
         let rip = read_reg(id, HV_X86_RIP)?;
         // Same access twice in a row: the framework did not install the page.
         if *ept_retry == Some((gpa, rip)) {
@@ -1791,7 +1927,8 @@ fn linear_gpa(id: hv_vcpuid_t, space: &GuestSpace, linear: u64) -> Result<u64, S
 fn handle_cpuid(id: hv_vcpuid_t, cpu: usize, machine: &Machine) -> Result<(), String> {
     let leaf = read_reg(id, HV_X86_RAX)? as u32;
     let sub = read_reg(id, HV_X86_RCX)? as u32;
-    let cr4 = read_vmcs(id, VMCS_CTRL_CR4_SHADOW)?;
+    // OSXSAVE is guest-owned (not in CR4_MASK), so the shadow can be stale.
+    let cr4 = read_vmcs(id, VMCS_GUEST_CR4)?;
     let regs = vmm::cpuid::cpuid(leaf, sub, cpu as u32, machine.cpus(), cr4 & (1 << 18) != 0);
     wreg(id, HV_X86_RAX, u64::from(regs.eax))?;
     wreg(id, HV_X86_RBX, u64::from(regs.ebx))?;
@@ -1925,9 +2062,18 @@ fn load_cr0(id: hv_vcpuid_t, msrs: &mut MsrBank, written: u64) -> Result<(), Str
 }
 
 fn load_cr4(id: hv_vcpuid_t, written: u64) -> Result<(), String> {
+    let old = read_vmcs(id, VMCS_CTRL_CR4_SHADOW)?;
     let guest = (written & 0xffff_ffff) & !(1 << 13);
     let (visible, shadow) = x86::publish_cr(guest);
     let hw = visible | (1 << 13);
+    // This exit means the mov did not retire, so PGE/PCIDE/SMEP/SMAP did not
+    // flush the TLB. CR4_MASK leaves those bits guest-owned; a hit here is a
+    // VMXE change, which FreeBSD does not combine with a global flush.
+    if old & (1 << 7) != guest & (1 << 7) {
+        host_log(format_args!(
+            "[Cube] intercepted CR4.PGE change {old:#x} -> {guest:#x} without a hardware TLB flush"
+        ));
+    }
     wreg(id, HV_X86_CR4, hw)?;
     wvmcs(id, VMCS_GUEST_CR4, hw)?;
     wvmcs(id, VMCS_CTRL_CR4_SHADOW, shadow)?;
@@ -1970,7 +2116,7 @@ fn log_msr(index: u32) {
     let mut seen = SEEN.lock().unwrap();
     if !seen.contains(&index) {
         seen.push(index);
-        host_log(format_args!("[VMM] MSR {index:#x} -> #GP(0)"));
+        host_log(format_args!("[Cube] MSR {index:#x} -> #GP(0)"));
     }
 }
 
@@ -1985,6 +2131,237 @@ fn advance_rip_by(id: hv_vcpuid_t, len: u64) -> Result<(), String> {
     }
     let rip = read_reg(id, HV_X86_RIP)?;
     wreg(id, HV_X86_RIP, rip.wrapping_add(len))
+}
+
+/// VM-entry checks that match the state saved after the last successful exit.
+/// `hv_vcpu_run` on 10.15 returns `HV_ERROR` and leaves the previous exit
+/// reason in place when the next entry is rejected.
+fn entry_failure_report(id: hv_vcpuid_t) -> String {
+    let vmcs = |field: u32| read_vmcs(id, field).unwrap_or(0);
+    let reg = |r: hv_x86_reg_t| read_reg(id, r).unwrap_or(0);
+    let rax = reg(HV_X86_RAX);
+    let rcx = reg(HV_X86_RCX);
+    let rdx = reg(HV_X86_RDX);
+    let rsp = vmcs(VMCS_GUEST_RSP);
+    let rip = vmcs(VMCS_GUEST_RIP);
+    let rflags = vmcs(VMCS_GUEST_RFLAGS);
+    let cr0 = vmcs(VMCS_GUEST_CR0);
+    let cr4 = vmcs(VMCS_GUEST_CR4);
+    let efer = vmcs(VMCS_GUEST_IA32_EFER);
+    let pat = vmcs(VMCS_GUEST_IA32_PAT);
+    let debugctl = vmcs(VMCS_GUEST_IA32_DEBUGCTL);
+    let dr7 = vmcs(VMCS_GUEST_DR7);
+    let entry = vmcs(VMCS_CTRL_VMENTRY_CONTROLS);
+    let exitc = vmcs(VMCS_CTRL_VMEXIT_CONTROLS);
+    let intr = vmcs(VMCS_CTRL_VMENTRY_IRQ_INFO);
+    let intr_err = vmcs(VMCS_CTRL_VMENTRY_EXC_ERROR);
+    let blocking = vmcs(VMCS_GUEST_INTERRUPTIBILITY);
+    let debug_exc = vmcs(VMCS_GUEST_DEBUG_EXC);
+    let link = vmcs(VMCS_GUEST_LINK_POINTER);
+    let gdtr_base = vmcs(VMCS_GUEST_GDTR_BASE);
+    let gdtr_lim = vmcs(VMCS_GUEST_GDTR_LIMIT);
+    let idtr_base = vmcs(VMCS_GUEST_IDTR_BASE);
+    let idtr_lim = vmcs(VMCS_GUEST_IDTR_LIMIT);
+    let qual = vmcs(VMCS_RO_EXIT_QUALIFIC);
+    let ilen = vmcs(VMCS_RO_VMEXIT_INSTR_LEN);
+
+    let mut problems = Vec::new();
+    if !canonical48(rip) {
+        problems.push(format!("RIP {rip:#x} is not canonical"));
+    }
+    if !canonical48(rsp) {
+        problems.push(format!("RSP {rsp:#x} is not canonical"));
+    }
+    let rflags_mbz = (1 << 3) | (1 << 5) | (1 << 15) | !0x3f_ffff;
+    if rflags & 2 == 0 || rflags & rflags_mbz != 0 {
+        problems.push(format!("RFLAGS {rflags:#x} fails reserved-bit checks"));
+    }
+    if entry & VMENTRY_GUEST_IA32E != 0 && rflags & (1 << 17) != 0 {
+        problems.push("RFLAGS.VM is set in IA-32e mode".into());
+    }
+    if cr0 & (1 << 31) != 0 && cr0 & 1 == 0 {
+        problems.push(format!("CR0 {cr0:#x} has PG without PE"));
+    }
+    if cr0 & (1 << 5) == 0 {
+        problems.push(format!("CR0 {cr0:#x} has NE clear"));
+    }
+    if cr0 & (1 << 29) != 0 && cr0 & (1 << 30) == 0 {
+        problems.push(format!("CR0 {cr0:#x} has NW without CD"));
+    }
+    // Architectural CR0 reserved bits: 63:32, 28:19, 17, 15:6.
+    let cr0_mbz = 0xffff_ffff_0000_0000u64 | (0x3ff << 19) | (1 << 17) | (0x3ff << 6);
+    if cr0 & cr0_mbz != 0 {
+        problems.push(format!("CR0 {cr0:#x} has reserved bits"));
+    }
+    if entry & VMENTRY_GUEST_IA32E != 0 && cr4 & (1 << 5) == 0 {
+        problems.push(format!("CR4 {cr4:#x} has PAE clear in IA-32e mode"));
+    }
+    if cr4 & (1 << 13) == 0 {
+        problems.push(format!("CR4 {cr4:#x} has VMXE clear"));
+    }
+    if efer & (1 << 10) != 0 && entry & VMENTRY_GUEST_IA32E == 0 {
+        problems.push(format!("EFER.LMA set but IA-32e entry control clear ({efer:#x})"));
+    }
+    if efer & (1 << 10) == 0 && entry & VMENTRY_GUEST_IA32E != 0 {
+        problems.push(format!("IA-32e entry control set but EFER.LMA clear ({efer:#x})"));
+    }
+    let efer_ok = (1 << 0) | (1 << 8) | (1 << 10) | (1 << 11);
+    if efer & !efer_ok != 0 {
+        problems.push(format!("EFER {efer:#x} has reserved bits"));
+    }
+    if entry & VMENTRY_LOAD_IA32_PAT != 0 && !pat_legal(pat) {
+        problems.push(format!("PAT {pat:#x} is illegal and load-PAT is set"));
+    } else if !pat_legal(pat) {
+        problems.push(format!("PAT {pat:#x} is illegal (load-PAT is off)"));
+    }
+    if debugctl != 0 {
+        problems.push(format!("IA32_DEBUGCTL {debugctl:#x} is not zero"));
+    }
+    if dr7 >> 32 != 0 {
+        problems.push(format!("DR7 {dr7:#x} has bits above 31"));
+    }
+    if link != u64::MAX {
+        problems.push(format!("VMCS link pointer {link:#x} is not all-ones"));
+    }
+    if !canonical48(gdtr_base) {
+        problems.push(format!("GDTR base {gdtr_base:#x} is not canonical"));
+    }
+    if !canonical48(idtr_base) {
+        problems.push(format!("IDTR base {idtr_base:#x} is not canonical"));
+    }
+    if gdtr_lim >> 16 != 0 {
+        problems.push(format!("GDTR limit {gdtr_lim:#x} has bits above 15"));
+    }
+    if idtr_lim >> 16 != 0 {
+        problems.push(format!("IDTR limit {idtr_lim:#x} has bits above 15"));
+    }
+    if blocking >> 5 != 0 {
+        problems.push(format!("interruptibility {blocking:#x} has reserved bits"));
+    }
+    if intr & (1 << 31) != 0 {
+        problems.push(format!("VM-entry interruption info {intr:#x} is valid"));
+    }
+
+    let ia32e = entry & VMENTRY_GUEST_IA32E != 0;
+    let mut segs = String::new();
+    for (name, sel_f, base_f, lim_f, ar_f, system) in [
+        ("cs", VMCS_GUEST_CS, VMCS_GUEST_CS_BASE, VMCS_GUEST_CS_LIMIT, VMCS_GUEST_CS_AR, false),
+        ("ss", VMCS_GUEST_SS, VMCS_GUEST_SS_BASE, VMCS_GUEST_SS_LIMIT, VMCS_GUEST_SS_AR, false),
+        ("ds", VMCS_GUEST_DS, VMCS_GUEST_DS_BASE, VMCS_GUEST_DS_LIMIT, VMCS_GUEST_DS_AR, false),
+        ("es", VMCS_GUEST_ES, VMCS_GUEST_ES_BASE, VMCS_GUEST_ES_LIMIT, VMCS_GUEST_ES_AR, false),
+        ("fs", VMCS_GUEST_FS, VMCS_GUEST_FS_BASE, VMCS_GUEST_FS_LIMIT, VMCS_GUEST_FS_AR, false),
+        ("gs", VMCS_GUEST_GS, VMCS_GUEST_GS_BASE, VMCS_GUEST_GS_LIMIT, VMCS_GUEST_GS_AR, false),
+        ("tr", VMCS_GUEST_TR, VMCS_GUEST_TR_BASE, VMCS_GUEST_TR_LIMIT, VMCS_GUEST_TR_AR, true),
+        ("ldtr", VMCS_GUEST_LDTR, VMCS_GUEST_LDTR_BASE, VMCS_GUEST_LDTR_LIMIT, VMCS_GUEST_LDTR_AR, true),
+    ] {
+        let sel = vmcs(sel_f);
+        let base = vmcs(base_f);
+        let lim = vmcs(lim_f);
+        let ar = vmcs(ar_f);
+        segs.push_str(&format!(
+            " {name}:sel={sel:#x},base={base:#x},lim={lim:#x},ar={ar:#x}"
+        ));
+        check_seg(name, sel, base, lim, ar, system, ia32e, gdtr_lim, &mut problems);
+    }
+
+    let why = if problems.is_empty() {
+        "no basic guest-state check failed".to_string()
+    } else {
+        problems.join("; ")
+    };
+    format!(
+        "\n  rax={rax:#x} rcx={rcx:#x} rdx={rdx:#x} rsp={rsp:#x} qual={qual:#x} ilen={ilen:#x}\n  debugctl={debugctl:#x} dr7={dr7:#x} exit_ctls={exitc:#x} entry_intr={intr:#x} entry_err={intr_err:#x} block={blocking:#x} dbg_exc={debug_exc:#x} link={link:#x}\n  gdtr={gdtr_base:#x}/{gdtr_lim:#x} idtr={idtr_base:#x}/{idtr_lim:#x}\n  segs:{segs}\n  entry-checks: {why}"
+    )
+}
+
+fn canonical48(value: u64) -> bool {
+    let top = value >> 47;
+    top == 0 || top == 0x1_ffff
+}
+
+fn pat_legal(pat: u64) -> bool {
+    for i in 0..8 {
+        match (pat >> (i * 8)) & 0xff {
+            0 | 1 | 4 | 5 | 6 | 7 => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn check_seg(
+    name: &str,
+    sel: u64,
+    base: u64,
+    limit: u64,
+    ar: u64,
+    system: bool,
+    ia32e: bool,
+    gdtr_lim: u64,
+    problems: &mut Vec<String>,
+) {
+    if ar & !0x1_f0ff != 0 {
+        problems.push(format!("{name} access rights {ar:#x} have reserved bits"));
+    }
+    let unusable = ar & (1 << 16) != 0;
+    if !canonical48(base) {
+        problems.push(format!("{name} base {base:#x} is not canonical"));
+    }
+    if name == "cs" && unusable {
+        problems.push("CS is unusable".into());
+    }
+    if ia32e && name == "cs" {
+        let long = ar & (1 << 13) != 0;
+        let db = ar & (1 << 14) != 0;
+        if long && db {
+            problems.push(format!("CS.L and CS.D are both set (ar {ar:#x})"));
+        }
+        let ty = ar & 0xf;
+        if ty & 0x8 == 0 {
+            problems.push(format!("CS type {ty:#x} is not code"));
+        }
+    }
+    if ia32e && name == "ss" && !unusable {
+        let ty = ar & 0xf;
+        if ar & (1 << 4) == 0 || ty & 0x8 != 0 || ty & 0x2 == 0 {
+            problems.push(format!("SS type {ty:#x} is not a writable data segment"));
+        }
+    }
+    if system && name == "tr" {
+        if unusable {
+            problems.push("TR is unusable".into());
+        }
+        let ty = ar & 0xf;
+        if ia32e && ty != 11 {
+            problems.push(format!("TR type {ty} is not a busy 64-bit TSS"));
+        }
+        if ar & (1 << 4) != 0 {
+            problems.push("TR is marked as a code/data segment".into());
+        }
+        if ar & (1 << 7) == 0 {
+            problems.push("TR is not present".into());
+        }
+        // A 64-bit system descriptor is 16 bytes. The selector must cover it.
+        let end = (sel & !7).saturating_add(15);
+        if sel & 4 != 0 || end > gdtr_lim {
+            problems.push(format!(
+                "TR selector {sel:#x} is outside GDTR limit {gdtr_lim:#x}"
+            ));
+        }
+    }
+    if system && name == "ldtr" && !unusable {
+        let ty = ar & 0xf;
+        if ty != 2 {
+            problems.push(format!("LDTR type {ty} is not an LDT"));
+        }
+        let end = (sel & !7).saturating_add(15);
+        if sel & 4 != 0 || end > gdtr_lim {
+            problems.push(format!(
+                "LDTR selector {sel:#x} is outside GDTR limit {gdtr_lim:#x}"
+            ));
+        }
+    }
+    let _ = limit;
 }
 
 fn dump_guest(id: hv_vcpuid_t) -> String {
@@ -2143,5 +2520,32 @@ mod tests {
             .expect("AP still in wait_for_sipi");
         assert_eq!(stopped, None);
         assert!(vmm::terminal::reboot_requested());
+    }
+
+    #[test]
+    fn running_ap_init_waits_for_a_new_sipi() {
+        let ap = Arc::new(Kick::ap());
+        assert!(!ap.init_ipi());
+        assert!(ap.sipi(0x10));
+        assert!(!ap.sipi(0x11));
+        assert!(ap.init_ipi());
+        assert!(ap.take_reinit());
+        assert!(!ap.take_reinit());
+        let parked = Arc::clone(&ap);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(parked.wait_for_sipi());
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(rx.try_recv().is_err());
+        assert!(ap.sipi(0x22));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some(0x22)
+        );
+
+        let bsp = Kick::bsp();
+        assert!(!bsp.init_ipi());
+        assert!(!bsp.sipi(0x10));
     }
 }

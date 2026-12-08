@@ -273,7 +273,7 @@ bool vmm_cocoa_run(uint32_t width, uint32_t height) {
         }
         window.contentView = view;
         window.delegate = view;
-        window.title = @"vmm-intel";
+        window.title = @"Cube";
         [window center];
         [window makeKeyAndOrderFront:nil];
         [window makeFirstResponder:view];

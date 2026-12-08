@@ -61,7 +61,7 @@ desktop packages, starts Xorg with SCFB, runs the input/update verifier, reboots
 and powers off cleanly:
 
 ```sh
-python3 scripts/check_install.py /tmp/vmm-gui-fix/debug/vmm \
+python3 scripts/check_install.py /tmp/cube-gui-fix/debug/cube \
   --iso FreeBSD-14.4-RELEASE-arm64-aarch64-disc1.iso \
   --desktop --keep
 ```
@@ -71,7 +71,7 @@ the desktop environment instead of the default `twm` test session:
 
 ```sh
 mkdir -p "$HOME/VMs"
-python3 -B scripts/check_install.py target/debug/vmm \
+python3 -B scripts/check_install.py target/debug/cube \
   --iso FreeBSD-14.4-RELEASE-arm64-aarch64-disc1.iso \
   --desktop-environment xfce --desktop-timeout 2400 \
   --artifacts "$HOME/VMs" --keep
@@ -106,7 +106,7 @@ and sent to FreeBSD's `pw` command over SSH standard input, rather than placed
 on the command line:
 
 ```sh
-python3 -B scripts/check_install.py target/debug/vmm \
+python3 -B scripts/check_install.py target/debug/cube \
   --iso FreeBSD-14.4-RELEASE-arm64-aarch64-disc1.iso \
   --desktop-environment xfce --desktop-user darcy \
   --desktop-password-file "$HOME/VMs/xfce-password.txt" \
@@ -174,7 +174,7 @@ Then run from the repository root:
 
 ```sh
 INSTALL=/path/to/vmm-install-XXXXXX  # replace with the printed artifact path
-./target/debug/vmm \
+./target/debug/cube \
   --freebsd "$INSTALL/boot/kernel/kernel" --multiuser \
   --disk "$INSTALL/installed.img" \
   --ram 2048 --cpus 2 \
@@ -199,8 +199,8 @@ instance first and replace `--vnc` in the foreground command with `--gui native`
 ```sh
 INSTALL=/path/to/vmm-install-XXXXXX
 CARGO_TARGET_DIR=/tmp/vmm-gui-fix cargo build --locked
-codesign --entitlements entitlements.plist --force -s - /tmp/vmm-gui-fix/debug/vmm
-/tmp/vmm-gui-fix/debug/vmm \
+codesign --entitlements entitlements.plist --force -s - /tmp/cube-gui-fix/debug/cube
+/tmp/cube-gui-fix/debug/cube \
   --freebsd "$INSTALL/boot/kernel/kernel" --multiuser \
   --disk "$INSTALL/installed.img" --ram 2048 --cpus 2 \
   --net vmnet-proxy --ssh-port 2222 \
@@ -293,7 +293,7 @@ Use the printed artifact directory as `$INSTALL`. Start its installed system
 with a configurable 1024×768 framebuffer:
 
 ```sh
-/tmp/vmm-gui-fix/debug/vmm \
+/tmp/cube-gui-fix/debug/cube \
   --freebsd "$INSTALL/boot/kernel/kernel" --multiuser \
   --disk "$INSTALL/installed.img" --ram 2048 --cpus 2 \
   --net vmnet-proxy --ssh-port 2222 \

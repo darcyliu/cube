@@ -54,8 +54,70 @@ fn signal_irq(gate: &IrqGate) {
     }
 }
 
-fn offered_features() -> u64 {
-    VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_F_VERSION_1
+const VIRTIO_NET_F_CTRL_VQ: u64 = 1 << 17;
+const VIRTIO_NET_F_MQ: u64 = 1 << 22;
+const VIRTIO_NET_CTRL_MQ: u8 = 4;
+const VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET: u8 = 0;
+const VIRTIO_NET_OK: u8 = 0;
+const VIRTIO_NET_ERR: u8 = 1;
+
+fn fnv1a(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for byte in bytes {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Stable RX steering. Uses the five-tuple when the frame parses as IPv4 or
+/// IPv6 TCP/UDP, and the Ethernet header otherwise.
+fn flow_hash(frame: &[u8]) -> u32 {
+    if frame.len() < 14 {
+        return fnv1a(frame);
+    }
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    if ethertype == 0x0800 && frame.len() >= 34 {
+        let ihl = usize::from(frame[14] & 0x0f) * 4;
+        if frame[14] >> 4 == 4 && ihl >= 20 && frame.len() >= 14 + ihl {
+            let proto = frame[23];
+            let mut hash = fnv1a(&frame[26..30]);
+            hash ^= fnv1a(&frame[30..34]);
+            hash ^= fnv1a(&[proto]);
+            if (proto == 6 || proto == 17) && frame.len() >= 14 + ihl + 4 {
+                hash ^= fnv1a(&frame[14 + ihl..14 + ihl + 4]);
+            }
+            return hash;
+        }
+    }
+    if ethertype == 0x86dd && frame.len() >= 54 && frame[14] >> 4 == 6 {
+        let proto = frame[20];
+        let mut hash = fnv1a(&frame[22..38]);
+        hash ^= fnv1a(&frame[38..54]);
+        hash ^= fnv1a(&[proto]);
+        if (proto == 6 || proto == 17) && frame.len() >= 58 {
+            hash ^= fnv1a(&frame[54..58]);
+        }
+        return hash;
+    }
+    fnv1a(&frame[..14])
+}
+
+fn flow_pair(frame: &[u8], pairs: u32) -> usize {
+    if pairs <= 1 {
+        0
+    } else {
+        (flow_hash(frame) as usize) % pairs as usize
+    }
+}
+
+fn offered_features(max_pairs: u32) -> u64 {
+    let mq = if max_pairs > 1 {
+        VIRTIO_NET_F_MQ | VIRTIO_NET_F_CTRL_VQ
+    } else {
+        0
+    };
+    mq | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_F_VERSION_1
 }
 
 struct NetDebugStats {
@@ -98,19 +160,19 @@ fn net_log(msg: &str) {
 fn write_net_stats(inner: &VirtioNetInner) {
     let rx_avail = inner
         .mem
-        .read_u16(inner.rx_queue.avail_ring.saturating_add(2))
+        .read_u16(inner.queues[0].avail_ring.saturating_add(2))
         .unwrap_or(0);
     let rx_used = inner
         .mem
-        .read_u16(inner.rx_queue.used_ring.saturating_add(2))
+        .read_u16(inner.queues[0].used_ring.saturating_add(2))
         .unwrap_or(0);
     let tx_avail = inner
         .mem
-        .read_u16(inner.tx_queue.avail_ring.saturating_add(2))
+        .read_u16(inner.queues[1].avail_ring.saturating_add(2))
         .unwrap_or(0);
     let tx_used = inner
         .mem
-        .read_u16(inner.tx_queue.used_ring.saturating_add(2))
+        .read_u16(inner.queues[1].used_ring.saturating_add(2))
         .unwrap_or(0);
     net_log(&format!(
         "tx_pkts={} tx_bytes={} rx_pkts={} rx_bytes={} rx_drop={} rx_nomem={} irq_raise={} tx_notify={} vmnet_err={} sock_drop={} backlog={} irq_pending={} rx_last={} rx_avail={} rx_used={} tx_last={} tx_avail={} tx_used={} rx_ready={} tx_ready={}",
@@ -126,14 +188,14 @@ fn write_net_stats(inner: &VirtioNetInner) {
         NET_STATS.sock_drop.load(Ordering::Relaxed),
         inner.rx_backlog.len(),
         inner.irq_gate.pending.load(Ordering::Relaxed),
-        inner.rx_queue.last_avail_idx,
+        inner.queues[0].last_avail_idx,
         rx_avail,
         rx_used,
-        inner.tx_queue.last_avail_idx,
+        inner.queues[1].last_avail_idx,
         tx_avail,
         tx_used,
-        inner.rx_queue.ready,
-        inner.tx_queue.ready,
+        inner.queues[0].ready,
+        inner.queues[1].ready,
     ));
 }
 
@@ -754,9 +816,17 @@ fn socket_rx_loop(
                     match record {
                         crate::vmnet_proto::ClientRecord::Forward(frame) => {
                             if let Some(ip) = dhcp_guest_address(&frame, mac) {
-                                let mut address = discovered.lock().unwrap();
-                                if *address != Some(ip) {
-                                    *address = Some(ip);
+                                let changed = {
+                                    let mut address = discovered.lock().unwrap();
+                                    if *address != Some(ip) {
+                                        *address = Some(ip);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if changed {
+                                    crate::forward::publish_guest_address(ip);
                                     crate::host_log!(
                                         "[VirtIO-Net] Guest DHCP address: {ip} (--ssh-port destination)"
                                     );
@@ -848,8 +918,9 @@ pub struct VirtioNetInner {
     mac: [u8; 6],
     status: u32,
     driver_features: u64,
-    rx_queue: VirtQueue,
-    tx_queue: VirtQueue,
+    queues: Vec<VirtQueue>,
+    max_pairs: u32,
+    active_pairs: u32,
     mem: Arc<GuestMemory>,
     backend: Arc<Mutex<Box<dyn NetBackend>>>,
     rx_backlog: VecDeque<Vec<u8>>,
@@ -877,8 +948,9 @@ impl VirtioNetInner {
             mac,
             status: 0,
             driver_features: 0,
-            rx_queue: fresh_queue(),
-            tx_queue: fresh_queue(),
+            queues: vec![fresh_queue(); 2],
+            max_pairs: 1,
+            active_pairs: 1,
             mem,
             backend: Arc::new(Mutex::new(backend)),
             rx_backlog: VecDeque::new(),
@@ -890,22 +962,18 @@ impl VirtioNetInner {
     fn reset(&mut self) {
         self.status = 0;
         self.driver_features = 0;
-        self.rx_queue = fresh_queue();
-        self.tx_queue = fresh_queue();
+        self.queues.fill(fresh_queue());
+        self.active_pairs = 1;
         self.rx_backlog.clear();
         self.irq_gate.pending.store(false, Ordering::Relaxed);
     }
 
     fn queue_mut(&mut self, sel: u16) -> Option<&mut VirtQueue> {
-        match sel {
-            0 => Some(&mut self.rx_queue),
-            1 => Some(&mut self.tx_queue),
-            _ => None,
-        }
+        self.queues.get_mut(usize::from(sel))
     }
 
     fn device_feature_word(&self, select: u32) -> u32 {
-        let features = offered_features();
+        let features = offered_features(self.max_pairs);
         match select {
             0 => features as u32,
             1 => (features >> 32) as u32,
@@ -933,7 +1001,8 @@ impl VirtioNetInner {
     }
 
     fn read_config(&self, offset: usize, size: usize) -> u64 {
-        let mut cfg = [0u8; 8];
+        let mut cfg = [0u8; 10];
+        cfg[8..10].copy_from_slice(&(self.max_pairs as u16).to_le_bytes());
         cfg[..6].copy_from_slice(&self.mac);
         cfg[6..8].copy_from_slice(&VIRTIO_NET_S_LINK_UP.to_le_bytes());
         if size == 0 || offset >= cfg.len() || size > cfg.len() - offset {
@@ -977,11 +1046,6 @@ impl VirtioNetInner {
         }
         self.drain_rx_backlog();
 
-        if !self.rx_queue.ready || self.rx_queue.avail_ring == 0 || self.rx_queue.desc_table == 0 {
-            self.push_backlog(packet);
-            return;
-        }
-
         if !self.rx_backlog.is_empty() || !self.deliver_to_rx_queue(packet) {
             // Queue was full, or an older frame is still waiting. Keep order.
             self.push_backlog(packet);
@@ -992,12 +1056,16 @@ impl VirtioNetInner {
         if !self.dma_allowed() {
             return false;
         }
-        let q_size = self.rx_queue.size;
+        let index = 2 * flow_pair(packet, self.active_pairs);
+        if !self.queues[index].ready {
+            return false;
+        }
+        let q_size = self.queues[index].size;
         if q_size == 0 {
             return false;
         }
 
-        match self.rx_queue.pending_count(&self.mem) {
+        match self.queues[index].pending_count(&self.mem) {
             Ok(0) => {
                 NET_STATS.rx_nomem.fetch_add(1, Ordering::Relaxed);
                 return false;
@@ -1005,28 +1073,30 @@ impl VirtioNetInner {
             Ok(_) => {}
             Err(_) => {
                 self.status |= VIRTIO_STATUS_NEEDS_RESET;
-                self.rx_queue.ready = false;
+                self.queues[index].ready = false;
                 return false;
             }
         }
-        let ring_elem_offset = self.rx_queue.avail_ring
+        let ring_elem_offset = self.queues[index].avail_ring
             + 4
-            + 2 * (self.rx_queue.last_avail_idx as u64 % q_size as u64);
+            + 2 * (self.queues[index].last_avail_idx as u64 % q_size as u64);
         let head_desc = self.mem.read_u16(ring_elem_offset).unwrap();
-        let chain = match self
-            .rx_queue
-            .descriptors(&self.mem, head_desc, false, 65536)
-        {
+        let chain = match self.queues[index].descriptors(
+            &self.mem,
+            head_desc,
+            self.driver_features & VIRTIO_RING_F_INDIRECT_DESC != 0,
+            65536,
+        ) {
             Ok(d) => d,
             Err(_) => {
                 self.status |= VIRTIO_STATUS_NEEDS_RESET;
-                self.rx_queue.ready = false;
+                self.queues[index].ready = false;
                 return false;
             }
         };
         if chain.iter().any(|d| d.flags & VRING_DESC_F_WRITE == 0) {
             self.status |= VIRTIO_STATUS_NEEDS_RESET;
-            self.rx_queue.ready = false;
+            self.queues[index].ready = false;
             return false;
         }
         let total: usize = chain.iter().map(|d| d.len as usize).sum();
@@ -1071,25 +1141,22 @@ impl VirtioNetInner {
 
         publish_used(
             &self.mem,
-            &mut self.rx_queue,
+            &mut self.queues[index],
             head_desc,
             total_written as u32,
         );
-        self.rx_queue.last_avail_idx = self.rx_queue.last_avail_idx.wrapping_add(1);
+        self.queues[index].last_avail_idx = self.queues[index].last_avail_idx.wrapping_add(1);
 
         NET_STATS.rx_pkts.fetch_add(1, Ordering::Relaxed);
         NET_STATS
             .rx_bytes
             .fetch_add(packet.len() as u64, Ordering::Relaxed);
-        self.notify_used(self.rx_queue.avail_ring);
+        self.notify_used(self.queues[index].avail_ring);
         true
     }
 
     fn drain_rx_backlog(&mut self) {
         if !self.dma_allowed() {
-            return;
-        }
-        if !self.rx_queue.ready || self.rx_queue.avail_ring == 0 || self.rx_queue.desc_table == 0 {
             return;
         }
         while let Some(pkt) = self.rx_backlog.pop_front() {
@@ -1100,39 +1167,149 @@ impl VirtioNetInner {
         }
     }
 
-    fn process_tx(&mut self) -> Vec<Vec<u8>> {
+    fn process_ctrl(&mut self) {
+        let index = (2 * self.max_pairs) as usize;
+        if self.status
+            & (VIRTIO_STATUS_DRIVER_OK | VIRTIO_STATUS_NEEDS_RESET | VIRTIO_STATUS_FAILED)
+            != VIRTIO_STATUS_DRIVER_OK
+            || self.driver_features & VIRTIO_NET_F_CTRL_VQ == 0
+        {
+            return;
+        }
+        let mut queue = self.queues[index];
+        if !queue.ready || queue.avail_ring == 0 || queue.desc_table == 0 || queue.size == 0 {
+            return;
+        }
+        let count = match queue.pending_count(&self.mem) {
+            Ok(n) => n,
+            Err(_) => {
+                self.status |= VIRTIO_STATUS_NEEDS_RESET;
+                return;
+            }
+        };
+        let indirect = self.driver_features & VIRTIO_RING_F_INDIRECT_DESC != 0;
+        let mut curr_idx = queue.last_avail_idx;
+        let mut processed_any = false;
+        for _ in 0..count {
+            let ring_elem_offset = queue.avail_ring + 4 + 2 * (curr_idx as u64 % queue.size as u64);
+            let head = match self.mem.read_u16(ring_elem_offset) {
+                Ok(head) => head,
+                Err(_) => {
+                    self.status |= VIRTIO_STATUS_NEEDS_RESET;
+                    break;
+                }
+            };
+            let descriptors = match queue.descriptors(&self.mem, head, indirect, 256) {
+                Ok(d)
+                    if d.len() >= 2
+                        && d.last()
+                            .is_some_and(|d| d.flags & VRING_DESC_F_WRITE != 0 && d.len >= 1) =>
+                {
+                    d
+                }
+                _ => {
+                    self.status |= VIRTIO_STATUS_NEEDS_RESET;
+                    break;
+                }
+            };
+            let status_at = descriptors.len() - 1;
+            if descriptors[..status_at]
+                .iter()
+                .any(|d| d.flags & VRING_DESC_F_WRITE != 0)
+            {
+                self.status |= VIRTIO_STATUS_NEEDS_RESET;
+                break;
+            }
+            let mut data = Vec::new();
+            let mut read_ok = true;
+            for desc in &descriptors[..status_at] {
+                let start = data.len();
+                data.resize(start + desc.len as usize, 0);
+                if self.mem.read(desc.addr, &mut data[start..]).is_err() {
+                    self.status |= VIRTIO_STATUS_NEEDS_RESET;
+                    read_ok = false;
+                    break;
+                }
+            }
+            if !read_ok {
+                break;
+            }
+            let status = self.ctrl_command(&data);
+            if self
+                .mem
+                .write(descriptors[status_at].addr, &[status])
+                .is_err()
+            {
+                self.status |= VIRTIO_STATUS_NEEDS_RESET;
+                break;
+            }
+            publish_used(&self.mem, &mut queue, head, 1);
+            curr_idx = curr_idx.wrapping_add(1);
+            processed_any = true;
+        }
+        queue.last_avail_idx = curr_idx;
+        let avail = queue.avail_ring;
+        self.queues[index] = queue;
+        if processed_any {
+            self.notify_used(avail);
+        }
+    }
+
+    fn ctrl_command(&mut self, data: &[u8]) -> u8 {
+        if data.first() == Some(&VIRTIO_NET_CTRL_MQ)
+            && data.get(1) == Some(&VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET)
+        {
+            if self.driver_features & VIRTIO_NET_F_MQ == 0 || data.len() < 4 {
+                return VIRTIO_NET_ERR;
+            }
+            let pairs = u16::from_le_bytes([data[2], data[3]]) as u32;
+            if pairs == 0 || pairs > self.max_pairs {
+                return VIRTIO_NET_ERR;
+            }
+            self.active_pairs = pairs;
+            return VIRTIO_NET_OK;
+        }
+        VIRTIO_NET_ERR
+    }
+
+    fn process_tx(&mut self, index: usize) -> Vec<Vec<u8>> {
         let mut to_send = Vec::new();
-        if !self.tx_queue.ready || self.tx_queue.avail_ring == 0 || self.tx_queue.desc_table == 0 {
+        if !self.queues[index].ready
+            || self.queues[index].avail_ring == 0
+            || self.queues[index].desc_table == 0
+        {
             return to_send;
         }
 
-        let q_size = self.tx_queue.size;
+        let q_size = self.queues[index].size;
         if q_size == 0 {
             return to_send;
         }
 
-        let count = match self.tx_queue.pending_count(&self.mem) {
+        let count = match self.queues[index].pending_count(&self.mem) {
             Ok(n) => n,
             Err(_) => {
                 self.status |= VIRTIO_STATUS_NEEDS_RESET;
                 return to_send;
             }
         };
-        let mut curr_idx = self.tx_queue.last_avail_idx;
+        let mut curr_idx = self.queues[index].last_avail_idx;
         let mut processed_any = false;
 
         for _ in 0..count {
             let ring_elem_offset =
-                self.tx_queue.avail_ring + 4 + 2 * (curr_idx as u64 % q_size as u64);
+                self.queues[index].avail_ring + 4 + 2 * (curr_idx as u64 % q_size as u64);
             let head_desc = match self.mem.read_u16(ring_elem_offset) {
                 Ok(h) => h,
                 Err(_) => break,
             };
 
-            let descriptors = match self
-                .tx_queue
-                .descriptors(&self.mem, head_desc, false, 65536)
-            {
+            let descriptors = match self.queues[index].descriptors(
+                &self.mem,
+                head_desc,
+                self.driver_features & VIRTIO_RING_F_INDIRECT_DESC != 0,
+                65536,
+            ) {
                 Ok(d) if d.iter().all(|d| d.flags & VRING_DESC_F_WRITE == 0) => d,
                 _ => {
                     self.status |= VIRTIO_STATUS_NEEDS_RESET;
@@ -1161,16 +1338,16 @@ impl VirtioNetInner {
                 to_send.push(payload.to_vec());
             }
 
-            publish_used(&self.mem, &mut self.tx_queue, head_desc, 0);
+            publish_used(&self.mem, &mut self.queues[index], head_desc, 0);
 
             curr_idx = curr_idx.wrapping_add(1);
             processed_any = true;
         }
 
-        self.tx_queue.last_avail_idx = curr_idx;
+        self.queues[index].last_avail_idx = curr_idx;
 
         if processed_any {
-            self.notify_used(self.tx_queue.avail_ring);
+            self.notify_used(self.queues[index].avail_ring);
         }
         to_send
     }
@@ -1451,6 +1628,22 @@ impl VirtioNet {
         }
     }
 
+    pub fn configure_queue_pairs(&self, pairs: u32) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        if !(1..=16).contains(&pairs) || inner.status != 0 {
+            return Err("net queue pairs must be 1–16 and configured before activation".into());
+        }
+        inner.max_pairs = pairs;
+        inner
+            .queues
+            .resize((pairs * 2 + u32::from(pairs > 1)) as usize, fresh_queue());
+        Ok(())
+    }
+
+    pub(crate) fn num_queues(&self) -> u16 {
+        self.inner.lock().unwrap().queues.len() as u16
+    }
+
     pub(crate) fn device_feature_word(&self, select: u32) -> u32 {
         self.inner.lock().unwrap().device_feature_word(select)
     }
@@ -1479,10 +1672,13 @@ impl VirtioNet {
                 && inner.status & VIRTIO_STATUS_FEATURES_OK == 0;
             if became_features_ok {
                 let driver = inner.driver_features;
-                let offered = offered_features();
+                let offered = offered_features(inner.max_pairs);
                 // Non-transitional: FEATURES_OK sticks only when VERSION_1 is
                 // set and every driver bit was offered. Mask either way.
-                if driver & VIRTIO_F_VERSION_1 == 0 || driver & !offered != 0 {
+                if driver & VIRTIO_F_VERSION_1 == 0
+                    || driver & !offered != 0
+                    || (driver & VIRTIO_NET_F_MQ != 0 && driver & VIRTIO_NET_F_CTRL_VQ == 0)
+                {
                     next &= !(VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK);
                 }
                 inner.driver_features = driver & offered;
@@ -1506,11 +1702,7 @@ impl VirtioNet {
 
     pub(crate) fn queue(&self, sel: u16) -> Option<VirtQueue> {
         let inner = self.inner.lock().unwrap();
-        match sel {
-            0 => Some(inner.rx_queue),
-            1 => Some(inner.tx_queue),
-            _ => None,
-        }
+        inner.queues.get(usize::from(sel)).copied()
     }
 
     pub(crate) fn update_queue(&self, sel: u16, update: impl FnOnce(&mut VirtQueue)) {
@@ -1525,12 +1717,11 @@ impl VirtioNet {
     pub(crate) fn set_ready_low(&self, sel: u16, ready: bool) {
         let master = self.bus_master.load(Ordering::Acquire);
         let mut inner = self.inner.lock().unwrap();
-        match sel {
-            0 => inner.rx_queue.ready = ready,
-            1 => inner.tx_queue.ready = ready,
-            _ => return,
-        }
-        if sel == 0 && ready && master {
+        let Some(queue) = inner.queue_mut(sel) else {
+            return;
+        };
+        queue.ready = ready;
+        if sel % 2 == 0 && ready && master {
             inner.drain_rx_backlog();
         }
     }
@@ -1543,15 +1734,19 @@ impl VirtioNet {
     /// `PciHost`. This does not invoke the RX hook.
     pub(crate) fn notify(&self, queue: u16) -> (bool, Option<TxSubmit>) {
         let mut inner = self.inner.lock().unwrap();
-        if queue == 0 {
+        if inner.max_pairs > 1 && u32::from(queue) == inner.max_pairs * 2 {
+            inner.process_ctrl();
+            return (inner.irq_gate.pending.swap(false, Ordering::AcqRel), None);
+        }
+        if u32::from(queue) >= inner.active_pairs * 2 {
+            return (false, None);
+        }
+        if queue % 2 == 0 {
             inner.drain_rx_backlog();
             return (inner.irq_gate.pending.swap(false, Ordering::AcqRel), None);
         }
-        if queue != 1 {
-            return (false, None);
-        }
         NET_STATS.tx_notify.fetch_add(1, Ordering::Relaxed);
-        let frames = inner.process_tx();
+        let frames = inner.process_tx(usize::from(queue));
         let pending = inner.irq_gate.pending.swap(false, Ordering::AcqRel);
         let tx = if frames.is_empty() {
             None
@@ -1696,9 +1891,17 @@ fn deliver_host_frame(
     discovered: &crate::forward::GuestAddress,
 ) {
     if let Some(ip) = dhcp_guest_address(packet, mac) {
-        let mut address = discovered.lock().unwrap();
-        if *address != Some(ip) {
-            *address = Some(ip);
+        let changed = {
+            let mut address = discovered.lock().unwrap();
+            if *address != Some(ip) {
+                *address = Some(ip);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            crate::forward::publish_guest_address(ip);
             crate::host_log!("[VirtIO-Net] Guest DHCP address: {ip} (--ssh-port destination)");
         }
     }
@@ -1841,6 +2044,41 @@ mod backend_tests {
     use super::*;
 
     #[test]
+    fn control_queue_enables_second_pair_and_reset_returns_to_one() {
+        let mem = Arc::new(GuestMemory::allocate(0, 0x8000).unwrap());
+        let nic =
+            VirtioNet::from_backend([0; 6], Arc::clone(&mem), Box::new(UserMockBackend::new()));
+        nic.configure_queue_pairs(2).unwrap();
+        assert_eq!(nic.num_queues(), 5);
+        nic.set_driver_feature_word(0, (VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ) as u32);
+        nic.set_driver_feature_word(1, 1);
+        nic.set_status(15);
+        nic.set_bus_master(true);
+        nic.update_queue(4, |q| {
+            q.desc_table = 0x1000;
+            q.avail_ring = 0x2000;
+            q.used_ring = 0x3000;
+            q.ready = true;
+        });
+        mem.write_u64(0x1000, 0x4000).unwrap();
+        mem.write_u32(0x1008, 4).unwrap();
+        mem.write_u16(0x100c, VRING_DESC_F_NEXT).unwrap();
+        mem.write_u16(0x100e, 1).unwrap();
+        mem.write_u64(0x1010, 0x4010).unwrap();
+        mem.write_u32(0x1018, 1).unwrap();
+        mem.write_u16(0x101c, VRING_DESC_F_WRITE).unwrap();
+        mem.write(0x4000, &[4, 0, 2, 0]).unwrap();
+        mem.write(0x4010, &[0xff]).unwrap();
+        mem.write_u16(0x2002, 1).unwrap();
+        assert!(nic.notify(4).0);
+        assert_eq!(mem.read_u16(0x4010).unwrap(), 0);
+        assert_eq!(nic.inner.lock().unwrap().active_pairs, 2);
+        nic.set_status(0);
+        assert_eq!(nic.inner.lock().unwrap().active_pairs, 1);
+        assert!(!nic.queue(4).unwrap().ready);
+    }
+
+    #[test]
     fn reset_discards_firmware_queues_before_os_reinitializes_them() {
         let memory = Arc::new(GuestMemory::from_buffer(0, &vec![0; 0x4000]).unwrap());
         let mut inner = VirtioNetInner::new(
@@ -1851,13 +2089,13 @@ mod backend_tests {
         );
         inner.status = VIRTIO_STATUS_DRIVER_OK;
         inner.driver_features = VIRTIO_F_VERSION_1;
-        inner.rx_queue.ready = true;
-        inner.rx_queue.size = 64;
-        inner.rx_queue.last_avail_idx = 4;
-        inner.rx_queue.used_idx = 4;
-        inner.tx_queue.ready = true;
-        inner.tx_queue.last_avail_idx = 2;
-        inner.tx_queue.used_idx = 2;
+        inner.queues[0].ready = true;
+        inner.queues[0].size = 64;
+        inner.queues[0].last_avail_idx = 4;
+        inner.queues[0].used_idx = 4;
+        inner.queues[1].ready = true;
+        inner.queues[1].last_avail_idx = 2;
+        inner.queues[1].used_idx = 2;
         inner.irq_gate.pending.store(true, Ordering::Relaxed);
         inner.rx_backlog.push_back(vec![1]);
 
@@ -1865,7 +2103,7 @@ mod backend_tests {
 
         assert_eq!(inner.status, 0);
         assert_eq!(inner.driver_features, 0);
-        for queue in [inner.rx_queue, inner.tx_queue] {
+        for queue in [inner.queues[0], inner.queues[1]] {
             assert!(!queue.ready);
             assert_eq!(queue.size, NET_QUEUE_SIZE);
             assert_eq!(queue.last_avail_idx, 0);
@@ -1967,11 +2205,9 @@ mod backend_tests {
 /// In-process shared and bridge RX. Only `192.168.x.1` moves to `1.1.1.1`.
 /// The vmnet service uses `DhcpDnsScope::SharedBridge` on its own copy of the frame.
 fn patch_dhcp_response(buf: &mut [u8]) {
-    if crate::vmnet_proto::rewrite_dhcp_dns(
-        buf,
-        crate::vmnet_proto::DhcpDnsScope::GatewayOnly,
-        &[std::net::Ipv4Addr::new(1, 1, 1, 1)],
-    ) {
+    if crate::vmnet_proto::rewrite_dhcp_dns(buf, crate::vmnet_proto::DhcpDnsScope::GatewayOnly, &[
+        std::net::Ipv4Addr::new(1, 1, 1, 1),
+    ]) {
         crate::device_trace!(
             "[VirtIO-Net] Rewrote DHCP DNS server option from macOS host IP to 1.1.1.1"
         );

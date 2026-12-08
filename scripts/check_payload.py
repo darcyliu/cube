@@ -8,8 +8,8 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "debug", "vmm")
-BANNER = b"[vmm-intel] long mode guest on COM1"
+BIN = os.path.join(ROOT, "target", "debug", "cube")
+BANNER = b"[Cube] long mode guest on COM1"
 LOG = os.path.join(ROOT, "target", "check_payload.log")
 TIMEOUT_S = 10
 

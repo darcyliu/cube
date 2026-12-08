@@ -1,4 +1,7 @@
-//! Synthetic CPUID leaves. No host passthrough and no Hypervisor.framework.
+//! Synthetic CPUID capabilities and topology, with the host CPU's display name.
+//! Only the brand string is passed through; no Hypervisor.framework calls.
+
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuidRegs {
@@ -29,11 +32,49 @@ const LEAF1_EDX: u32 = (1 << 0)
     | (1 << 24)
     | (1 << 25)
     | (1 << 26);
-/// SSE3 SSSE3 CX16 SSE4.1 SSE4.2 POPCNT XSAVE. VMX, AVX, and x2APIC stay clear.
-const LEAF1_ECX: u32 =
-    (1 << 0) | (1 << 9) | (1 << 13) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 26) | (1 << 31);
+/// SSE3 SSSE3 CX16 PCID SSE4.1 SSE4.2 POPCNT XSAVE. VMX, AVX, and x2APIC stay clear.
+/// PCID is required for FreeBSD to use INVPCID instead of a CR4.PGE toggle.
+const LEAF1_ECX: u32 = (1 << 0)
+    | (1 << 9)
+    | (1 << 13)
+    | (1 << 17)
+    | (1 << 19)
+    | (1 << 20)
+    | (1 << 23)
+    | (1 << 26)
+    | (1 << 31);
 
-const BRAND: &[u8] = b"vmm-intel x86_64";
+const FALLBACK_BRAND: &[u8] = b"Cube x86_64";
+
+fn host_brand() -> &'static [u8; 48] {
+    static BRAND: OnceLock<[u8; 48]> = OnceLock::new();
+    BRAND.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // x86_64 always supports CPUID. Check the extended-leaf limit before
+            // reading the three brand leaves, and never pass through features.
+            let max = unsafe { std::arch::x86_64::__cpuid(0x8000_0000) }.eax;
+            if max >= 0x8000_0004 {
+                let mut raw = [0u8; 48];
+                for (index, chunk) in raw.chunks_exact_mut(16).enumerate() {
+                    let regs = unsafe { std::arch::x86_64::__cpuid(0x8000_0002 + index as u32) };
+                    for (word, bytes) in [regs.eax, regs.ebx, regs.ecx, regs.edx]
+                        .into_iter()
+                        .zip(chunk.chunks_exact_mut(4))
+                    {
+                        bytes.copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+                if raw.iter().any(|byte| *byte != 0 && *byte != b' ') {
+                    return raw;
+                }
+            }
+        }
+        let mut raw = [0u8; 48];
+        raw[..FALLBACK_BRAND.len()].copy_from_slice(FALLBACK_BRAND);
+        raw
+    })
+}
 
 /// `cr4_osxsave` is guest CR4 bit 18, not the hardware VMXE bit.
 pub fn cpuid(leaf: u32, subleaf: u32, cpu: u32, ncpus: u32, cr4_osxsave: bool) -> CpuidRegs {
@@ -63,7 +104,21 @@ pub fn cpuid(leaf: u32, subleaf: u32, cpu: u32, ncpus: u32, cr4_osxsave: bool) -
                 edx: LEAF1_EDX,
             }
         }
-        4 | 7 => zero,
+        4 => zero,
+        // INVPCID only. SMEP (bit 7) and SMAP (bit 20) stay clear. FreeBSD
+        // selects the INVPCID shootdown path only when leaf 1 also has PCID.
+        7 => {
+            if subleaf == 0 {
+                CpuidRegs {
+                    eax: 0,
+                    ebx: 1 << 10,
+                    ecx: 0,
+                    edx: 0,
+                }
+            } else {
+                zero
+            }
+        }
         0xB => leaf_b(subleaf, cpu, ncpus),
         0xD => match subleaf {
             0 => CpuidRegs {
@@ -99,7 +154,7 @@ pub fn cpuid(leaf: u32, subleaf: u32, cpu: u32, ncpus: u32, cr4_osxsave: bool) -
             ecx: 1,                                 // LAHF/SAHF
             edx: (1 << 11) | (1 << 20) | (1 << 29), // SYSCALL NX LM
         },
-        0x8000_0002..=0x8000_0004 => brand_leaf(leaf - 0x8000_0002),
+        0x8000_0002..=0x8000_0004 => brand_leaf(host_brand(), leaf - 0x8000_0002),
         0x8000_0007 => CpuidRegs {
             eax: 0,
             ebx: 0,
@@ -143,10 +198,7 @@ fn leaf_b(subleaf: u32, cpu: u32, ncpus: u32) -> CpuidRegs {
     }
 }
 
-fn brand_leaf(index: u32) -> CpuidRegs {
-    let mut raw = [0u8; 48];
-    let n = BRAND.len().min(raw.len());
-    raw[..n].copy_from_slice(&BRAND[..n]);
+fn brand_leaf(raw: &[u8; 48], index: u32) -> CpuidRegs {
     let start = (index as usize) * 16;
     let chunk = &raw[start..start + 16];
     CpuidRegs {
@@ -161,6 +213,42 @@ fn brand_leaf(index: u32) -> CpuidRegs {
 mod tests {
     use super::*;
 
+    fn brand_bytes(regs: CpuidRegs) -> Vec<u8> {
+        [regs.eax, regs.ebx, regs.ecx, regs.edx]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn brand_leaves_preserve_all_48_bytes_in_register_order() {
+        let raw = std::array::from_fn(|index| index as u8);
+        let decoded: Vec<_> = (0..3)
+            .flat_map(|index| brand_bytes(brand_leaf(&raw, index)))
+            .collect();
+        assert_eq!(decoded, raw);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[test]
+    fn guest_brand_matches_macos_host_processor_name() {
+        let output = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .expect("read macOS CPU brand");
+        assert!(output.status.success());
+        let expected = String::from_utf8(output.stdout).unwrap();
+        let raw: Vec<_> = (0x8000_0002..=0x8000_0004)
+            .flat_map(|leaf| brand_bytes(cpuid(leaf, 0, 0, 2, false)))
+            .collect();
+        let guest = String::from_utf8(raw).unwrap();
+        assert_eq!(guest.trim_matches('\0').trim(), expected.trim());
+        // Each vCPU sees the same brand even when guest OSXSAVE is enabled.
+        for leaf in 0x8000_0002..=0x8000_0004 {
+            assert_eq!(cpuid(leaf, 0, 0, 2, false), cpuid(leaf, 0, 1, 2, true));
+        }
+    }
+
     #[test]
     fn leaf1_hides_vmx_avx_and_keeps_cx16() {
         let r = cpuid(1, 0, 2, 4, false);
@@ -170,6 +258,7 @@ mod tests {
         assert_eq!((r.ebx >> 16) & 0xff, 4);
         assert_eq!((r.ebx >> 24) & 0xff, 2);
         assert_ne!(r.ecx & (1 << 13), 0);
+        assert_ne!(r.ecx & (1 << 17), 0);
         assert_eq!(r.ecx & (1 << 5), 0);
         assert_eq!(r.ecx & (1 << 21), 0);
         assert_eq!(r.ecx & (1 << 27), 0);
@@ -188,7 +277,11 @@ mod tests {
                 edx: 0,
             }
         );
-        assert_eq!(cpuid(7, 0, 0, 1, false).ebx, 0);
+        let leaf7 = cpuid(7, 0, 0, 1, false);
+        assert_eq!(leaf7.ebx, 1 << 10);
+        assert_eq!(leaf7.ecx, 0);
+        assert_eq!(leaf7.edx, 0);
+        assert_eq!(cpuid(7, 1, 0, 1, false).ebx, 0);
     }
 
     #[test]

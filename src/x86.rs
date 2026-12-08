@@ -46,7 +46,8 @@ const PTE_DIRTY: u64 = 1 << 6;
 const TABLE_FLAGS: u64 = PTE_PRESENT | PTE_RW | PTE_ACCESSED;
 const PAGE_FLAGS: u64 = TABLE_FLAGS | PTE_DIRTY;
 
-/// v1 CR masks are all-ones, so the read shadow equals the guest-visible value.
+/// Guest-visible control register. CR4.VMXE is masked on its own and is not
+/// part of this value; the read shadow matches the guest-visible bits.
 pub fn publish_cr(guest_visible: u64) -> (u64, u64) {
     (guest_visible, guest_visible)
 }

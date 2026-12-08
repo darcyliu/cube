@@ -8,7 +8,7 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "debug", "vmm")
+BIN = os.path.join(ROOT, "target", "debug", "cube")
 SRC = os.path.join(ROOT, "guest", "smp.S")
 OBJ = os.path.join(ROOT, "target", "smp.o")
 PAYLOAD = os.path.join(ROOT, "target", "smp.bin")

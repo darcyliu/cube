@@ -54,6 +54,11 @@ struct Regs {
     dll: u8,
     dlm: u8,
     lsr_oe: bool,
+    /// THRE interrupt is pending. Transmission completes immediately, so this
+    /// is armed when ETBEI is enabled and on each byte written to the holding
+    /// register. Reading IIR clears it. A real 16550 FIFO holds 16 bytes;
+    /// without this the guest drains one burst and then waits forever.
+    tx_irq: bool,
 }
 
 impl Regs {
@@ -68,6 +73,7 @@ impl Regs {
             dll: 1,
             dlm: 0,
             lsr_oe: false,
+            tx_irq: false,
         }
     }
 
@@ -111,9 +117,18 @@ impl Regs {
             1 if self.dlab() => self.dlm,
             1 => self.ier,
             2 => {
-                // FIFO-enable bits in 7:6. Bit 0 set: no interrupt pending.
+                // FIFO-enable bits in 7:6. Bit 0 clear means an interrupt is
+                // pending. Received data outranks the transmitter.
                 let fifo = if self.fcr & 1 != 0 { 0xc0 } else { 0 };
-                fifo | 0x01
+                let rx_irq = self.ier & 1 != 0 && !self.rx.is_empty();
+                if rx_irq {
+                    fifo | 0x04
+                } else if self.tx_irq {
+                    self.tx_irq = false;
+                    fifo | 0x02
+                } else {
+                    fifo | 0x01
+                }
             }
             3 => self.lcr,
             4 => self.mcr,
@@ -143,10 +158,17 @@ impl Regs {
                     self.push_rx(value);
                     return None;
                 }
+                if self.ier & 0x02 != 0 {
+                    self.tx_irq = true;
+                }
                 return Some(value);
             }
             1 if self.dlab() => self.dlm = value,
-            1 => self.ier = value & 0x0f,
+            1 => {
+                self.ier = value & 0x0f;
+                // THR is empty. Enabling ETBEI raises one THRE interrupt.
+                self.tx_irq = self.ier & 0x02 != 0;
+            }
             2 => {
                 if value & 0x02 != 0 {
                     self.rx.clear();
@@ -169,7 +191,10 @@ impl Regs {
 
 pub type IrqNotify = Arc<dyn Fn(bool) + Send + Sync>;
 
+pub type ConsoleInput = Arc<dyn Fn(&[u8], Option<(u16,u16)>) -> bool + Send + Sync>;
+
 pub struct Ns16550 {
+    paravirt: std::sync::OnceLock<ConsoleInput>,
     regs: Mutex<Regs>,
     log: Mutex<Option<File>>,
     hooks: ConsoleHooks,
@@ -193,6 +218,7 @@ impl Ns16550 {
         };
         Ok(Self {
             regs: Mutex::new(Regs::new()),
+            paravirt: Default::default(),
             log: Mutex::new(log),
             hooks,
             irq_level: Mutex::new(None),
@@ -200,7 +226,7 @@ impl Ns16550 {
         })
     }
 
-    /// GSI 4 is level-high while IER enables the receiver and RX is non-empty.
+    /// GSI 4 is level-high while a receiver or THRE interrupt is pending.
     /// FIFO trigger thresholds are not modeled; one queued byte is enough.
     pub fn set_irq_notify(&self, notify: IrqNotify) {
         *self.irq_notify.lock().unwrap() = Some(notify);
@@ -209,7 +235,7 @@ impl Ns16550 {
 
     pub fn gsi4_asserted(&self) -> bool {
         let regs = self.regs.lock().unwrap();
-        regs.ier & 1 != 0 && !regs.rx.is_empty()
+        (regs.ier & 1 != 0 && !regs.rx.is_empty()) || regs.tx_irq
     }
 
     pub fn read_port(&self, offset: u16, size: usize) -> u64 {
@@ -259,7 +285,7 @@ impl Ns16550 {
         }
     }
 
-    fn emit_tx(&self, bytes: &[u8]) {
+    pub(crate) fn emit_tx(&self, bytes: &[u8]) {
         let mut stdout = io::stdout().lock();
         for &ch in bytes {
             if ch == b'\n' {
@@ -275,16 +301,22 @@ impl Ns16550 {
         }
     }
 
-    /// Ctrl-] requests shutdown. CR is stored as LF.
+    pub fn set_console_input(&self, input: ConsoleInput) {
+        let _ = self.paravirt.set(input);
+    }
+
+    /// Preserve guest input bytes. Ctrl-] requests shutdown.
     pub fn push_host_bytes(&self, bytes: &[u8]) {
-        for &b in bytes {
-            if b == 0x1d {
-                eprintln!("\r\n[VMM] Escape key Ctrl-] pressed. Exiting VM.\r\n");
+        let split = bytes.iter().position(|&b| b == 0x1d).unwrap_or(bytes.len());
+        let data = &bytes[..split];
+        if !self.paravirt.get().is_some_and(|input| input(data,None)) {
+            let mut regs = self.regs.lock().unwrap();
+            for &b in data { regs.push_rx(b); }
+        }
+        if split < bytes.len() {
+                eprintln!("\r\n[Cube] Escape key Ctrl-] pressed. Exiting VM.\r\n");
                 (self.hooks.on_shutdown)();
-                return;
-            }
-            let byte = if b == b'\r' { b'\n' } else { b };
-            self.regs.lock().unwrap().push_rx(byte);
+
         }
         self.update_irq();
         (self.hooks.on_kick)();
@@ -302,6 +334,10 @@ impl Ns16550 {
     }
 
     fn nudge_if_shutdown(&self) {
+        if let Some(input) = self.paravirt.get() {
+            if let Some(size) = crate::terminal::check_and_clear_resize() { input(&[], Some((size.ws_col,size.ws_row))); }
+        }
+
         if crate::terminal::shutdown_requested() {
             (self.hooks.on_kick)();
         }
@@ -469,7 +505,7 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(uart.read_port(0, 1), b'h' as u64);
         assert_eq!(uart.read_port(0, 1), b'i' as u64);
-        assert_eq!(uart.read_port(0, 1), b'\n' as u64);
+        assert_eq!(uart.read_port(0, 1), b'\r' as u64);
         assert!(kicks.load(Ordering::Relaxed) >= 1);
         uart.push_host_bytes(&[0x1d]);
         assert!(shut.load(Ordering::Relaxed));
@@ -492,5 +528,23 @@ mod tests {
         assert_eq!(uart.read_port(0, 1), b'Z' as u64);
         assert!(!uart.gsi4_asserted());
         assert!(!line.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn thre_interrupt_arms_on_etbei_and_clears_on_iir() {
+        let uart = uart();
+        let line = Arc::new(AtomicBool::new(false));
+        let seen = line.clone();
+        uart.set_irq_notify(Arc::new(move |high| seen.store(high, Ordering::Relaxed)));
+        uart.write_port(1, 0x02, 1);
+        assert!(uart.gsi4_asserted());
+        assert!(line.load(Ordering::Relaxed));
+        assert_eq!(uart.read_port(2, 1), 0x02);
+        assert!(!uart.gsi4_asserted());
+        assert!(!line.load(Ordering::Relaxed));
+        uart.write_port(0, b'A' as u64, 1);
+        assert!(uart.gsi4_asserted());
+        assert_eq!(uart.read_port(2, 1), 0x02);
+        assert!(!uart.gsi4_asserted());
     }
 }

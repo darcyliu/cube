@@ -40,6 +40,7 @@ pub struct CfiPflash {
     cfi: [u8; 0x60],
     block_size: u32,
     backing: Option<File>,
+    durable: Vec<u8>,
     persistence_error: Option<String>,
     buffered_range: Option<(usize, usize)>,
 }
@@ -98,6 +99,7 @@ impl CfiPflash {
             cfi,
             block_size,
             backing: None,
+            durable: Vec::new(),
             persistence_error: None,
             buffered_range: None,
         }
@@ -133,18 +135,28 @@ impl CfiPflash {
             bytes
         };
         let mut flash = Self::new(storage, block_size);
+        flash.durable = flash.storage.clone();
         flash.backing = Some(file);
         Ok(flash)
     }
 
     fn persist(&mut self, start: usize, end: usize) {
         if let Some(file) = &self.backing {
+            // OVMF programs long runs of erased bytes one word at a time.
+            // Only skip writes known to match the last successful sync.
+            if self.persistence_error.is_none()
+                && self.durable[start..end] == self.storage[start..end]
+            {
+                return;
+            }
             if let Err(e) = file
                 .write_all_at(&self.storage[start..end], start as u64)
                 .and_then(|_| file.sync_data())
             {
                 self.status |= 0x30;
                 self.persistence_error = Some(format!("EFI variable write failed: {e}"));
+            } else {
+                self.durable[start..end].copy_from_slice(&self.storage[start..end]);
             }
         }
     }

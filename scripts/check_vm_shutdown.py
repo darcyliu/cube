@@ -100,7 +100,7 @@ def main():
                                 timeout=args.shutdown_timeout + 25)
         if response.get("result") != "guest-poweroff":
             raise RuntimeError("managed guest shutdown failed: " + json.dumps(response))
-        print("PASS SSH-coordinated guest PSCI poweroff (no forced stop)", flush=True)
+        print("PASS SSH-coordinated guest ACPI poweroff (no forced stop)", flush=True)
         passed = True
     finally:
         if vmmctl.live_status(state):

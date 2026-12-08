@@ -46,7 +46,7 @@ def publish(path, command):
 
 def guest_net(sudo, requested):
     mode = "vmnet" if sudo and requested is None else (requested or "vmnet-proxy")
-    iface = mode.removeprefix("bridge:")
+    iface = mode[len("bridge:"):] if mode.startswith("bridge:") else mode
     valid = mode in ("vmnet-proxy", "vmnet", "bridge") or (
         mode.startswith("bridge:") and iface != mode
         and re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,15}", iface) is not None)

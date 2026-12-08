@@ -28,7 +28,7 @@ class PlanTests(unittest.TestCase):
         spec = install_vm.specification(version="15", unattended=True, name="work")
         self.assertEqual((spec.version, spec.base, spec.name), ("15.1", "pkgbase", "work"))
         filename, url = install_vm.iso_location(spec.version)
-        self.assertEqual(filename, "FreeBSD-15.1-RELEASE-arm64-aarch64-disc1.iso")
+        self.assertEqual(filename, "FreeBSD-15.1-RELEASE-amd64-disc1.iso")
         self.assertIn("/ISO-IMAGES/15.1/", url)
 
     def test_15_0_unattended_and_interactive_desktop_are_rejected(self):
@@ -110,20 +110,17 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), b"iso-bytes")
             self.assertFalse(list(cache.glob("*.partial")))
 
-    def test_result_copies_the_kernel_and_records_shutdown_only_with_a_key(self):
+    def test_result_records_uefi_boot_and_records_shutdown_only_with_a_key(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            kernel = root / ".iso-boot" / "boot" / "kernel" / "kernel"
-            kernel.parent.mkdir(parents=True)
-            kernel.write_bytes(b"elf")
             spec = install_vm.specification(version="15.1", unattended=True, name="box",
                                             dest_root=root / "VMs")
             spec.dest.mkdir(parents=True)
             key = root / "id_ed25519"
             config_path = install_vm.write_result(spec, Path("/vmm"), Path("/images/disc.iso"),
-                                                  key, source_root=root)
-            self.assertEqual((spec.dest / "boot/kernel/kernel").read_bytes(), b"elf")
+                                                  key)
             config = json.loads(config_path.read_text())
+            self.assertEqual(config["boot"], {"mode": "uefi"})
             self.assertEqual(config["shutdown"]["identity_file"], str(key))
             self.assertEqual(config["disks"], [{"path": "installed.img"}])
             self.assertEqual(config["network"]["mode"], "vmnet-proxy")
@@ -140,14 +137,14 @@ class PlanTests(unittest.TestCase):
                                         dest_root=root)
         line = install_vm.direct_start(spec, binary)
         self.assertEqual(line.split()[0], str(binary))
-        self.assertTrue(line.split()[line.split().index("--freebsd") + 1]
-                        .endswith("/box/boot/kernel/kernel"))
+        self.assertTrue(line.split()[line.split().index("--efi-vars") + 1]
+                        .endswith("/box/efi-vars.fd"))
         self.assertTrue(any(part.endswith("/box/installed.img") for part in line.split()))
         self.assertIn("--net vmnet-proxy", line)
         self.assertIn("--ssh-port 2222", line)
         self.assertIn("--ram 1024", line)
         self.assertIn("--cpus 2", line)
-        self.assertIn("--multiuser", line)
+        self.assertIn("--uefi", line)
         self.assertNotIn("--vnc", line)
         self.assertNotIn("sudo", line)
         elevated = install_vm.direct_start(spec, binary, sudo=True)
@@ -159,7 +156,7 @@ class PlanTests(unittest.TestCase):
         shown = install_vm.direct_start(desktop, binary, display="1280x800")
         self.assertIn("--vnc 127.0.0.1:5901", shown)
         self.assertIn("--display 1280x800", shown)
-        self.assertIn("--ram 4096", shown)
+        self.assertIn("--ram 3072", shown)
         self.assertIn("--cpus 4", shown)
         self.assertIn("--net vmnet-proxy", shown)
 
@@ -197,7 +194,7 @@ class SeedTests(unittest.TestCase):
         self.assertIn('export COMPONENTS="base"', text)
         self.assertIn("/usr/freebsd-packages/repos", text)
         self.assertNotIn("DISTRIBUTIONS=", text)
-        self.assertIn('PARTITIONS="vtbd0"', text)
+        self.assertIn('PARTITIONS="vtbd1"', text)
         self.assertIn('hostname="box"', text)
 
     def test_distribution_seed_keeps_the_14_x_sets(self):

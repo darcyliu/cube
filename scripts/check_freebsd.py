@@ -13,7 +13,7 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "debug", "vmm")
+BIN = os.path.join(ROOT, "target", "debug", "cube")
 CODE = os.path.join(ROOT, "firmware", "OVMF_CODE.fd")
 VARS = os.path.join(ROOT, "firmware", "OVMF_VARS.fd")
 ISO = os.path.join(ROOT, "FreeBSD-14.4-RELEASE-amd64-disc1.iso")

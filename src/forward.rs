@@ -1,6 +1,8 @@
 //! Bounded TCP forwarding with synchronous startup errors and owned shutdown.
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -42,6 +44,33 @@ pub struct PortForward {
 }
 
 pub type GuestAddress = Arc<Mutex<Option<Ipv4Addr>>>;
+
+/// Publish a DHCP lease for cubectl's live status endpoint. The manager passes
+/// these variables to the engine and removes the runtime file on shutdown.
+pub fn publish_guest_address(ip: Ipv4Addr) {
+    let Some(path) = std::env::var_os("CUBE_RUNTIME_STATUS_PATH") else {
+        return;
+    };
+    let Ok(instance_id) = std::env::var("CUBE_INSTANCE_ID") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let result = (|| -> io::Result<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "instance_id": instance_id,
+            "ip": ip,
+        }))
+        .map_err(io::Error::other)?;
+        fs::write(&temp, body)?;
+        fs::rename(&temp, &path)
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(temp);
+        crate::host_log!("[VirtIO-Net] Could not publish DHCP lease status: {error}");
+    }
+}
 
 enum Destination {
     Fixed(SocketAddr),

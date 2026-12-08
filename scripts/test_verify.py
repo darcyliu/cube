@@ -64,9 +64,9 @@ class VerifyTests(unittest.TestCase):
         quick = verify.commands("quick")
         full = verify.commands("full")
         self.assertEqual([name for name, _cmd, _limit in quick],
-                         ["lib-tests", "build", "sign", "payload", "ovmf"])
+                         ["lib-tests", "build", "sign", "payload", "smp", "ovmf"])
         self.assertEqual([name for name, _cmd, _limit in full],
-                         ["lib-tests", "build", "sign", "payload", "ovmf", "freebsd"])
+                         ["lib-tests", "build", "sign", "payload", "smp", "ovmf", "freebsd"])
         lib = next(cmd for name, cmd, _limit in quick if name == "lib-tests")
         self.assertEqual(lib[:4], ["cargo", "+1.89.0", "test", "--lib"])
         self.assertIn("--offline", lib)

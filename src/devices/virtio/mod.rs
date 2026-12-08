@@ -2,10 +2,17 @@
 
 #![allow(dead_code)]
 
+pub mod balloon;
 pub mod block;
 pub mod net;
 pub mod p9;
+pub mod rng;
+pub mod fs;
+pub mod gpu;
+pub mod console;
+pub mod input;
 pub mod transport;
+pub mod vsock;
 
 // VirtIO MMIO Register Offsets (Modern, Version 2)
 pub const VIRTIO_MMIO_MAGIC_VALUE: u64 = 0x000;
@@ -182,7 +189,6 @@ impl VirtQueue {
             if flags & VRING_DESC_F_INDIRECT != 0 {
                 if !indirect
                     || in_indirect
-                    || !result.is_empty()
                     || flags & VRING_DESC_F_NEXT != 0
                     || len == 0
                     || len % 16 != 0
@@ -198,6 +204,9 @@ impl VirtQueue {
                 idx = 0;
                 in_indirect = true;
                 continue;
+            }
+            if result.len() >= self.size as usize {
+                return Err("descriptor chain exceeds queue size".into());
             }
             total = total
                 .checked_add(len as usize)

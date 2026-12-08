@@ -2,9 +2,27 @@ use std::fs;
 use std::process::Command;
 
 fn main() {
+    let git_hash = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let build_number = Command::new("git")
+        .args(["rev-list", "--count", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "1".to_string());
+    println!("cargo:rustc-env=CUBE_BUILD_GIT_HASH={git_hash}");
+    println!("cargo:rustc-env=CUBE_BUILD_NUMBER={build_number}");
     // Lib tests must not link Hypervisor. The bin references hv_* and also
     // forces the framework in, because ld drops it when a target has no hv_* use.
-    println!("cargo:rustc-link-arg-bin=vmm=-Wl,-needed_framework,Hypervisor");
+    println!("cargo:rustc-link-arg-bin=cube=-Wl,-needed_framework,Hypervisor");
     println!("cargo:rerun-if-changed=guest/payload.S");
     println!("cargo:rerun-if-changed=src/native.m");
 

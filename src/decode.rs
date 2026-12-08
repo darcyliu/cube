@@ -269,6 +269,10 @@ pub fn decode_mmio_bits(bytes: &[u8], default_bits: u32) -> Result<DecodedMmio, 
             byte_op: false,
         },
         0x63 => Class::ExtendDword,
+        0xF6 | 0xF7 => Class::AluImm {
+            byte_op: opcode == 0xF6,
+            sx8: false,
+        },
         0x80 => Class::AluImm {
             byte_op: true,
             sx8: false,
@@ -376,6 +380,10 @@ pub fn decode_mmio_bits(bytes: &[u8], default_bits: u32) -> Result<DecodedMmio, 
             })
         }
         Class::AluImm { byte_op, sx8 } => {
+            let test = matches!(opcode, 0xF6 | 0xF7);
+            if test && digit != 0 {
+                return Err("unsupported group-3 MMIO operation".into());
+            }
             let kind = if byte_op || sx8 {
                 ImmKind::Imm8
             } else {
@@ -388,11 +396,11 @@ pub fn decode_mmio_bits(bytes: &[u8], default_bits: u32) -> Result<DecodedMmio, 
             Ok(DecodedMmio {
                 len: i,
                 op: MmioOp::Alu {
-                    digit,
+                    digit: if test { 4 } else { digit },
                     width,
                     rhs: AluRhs::Imm(imm),
                     reg_dest: false,
-                    write: digit != 7,
+                    write: !test && digit != 7,
                 },
             })
         }
@@ -619,6 +627,23 @@ fn merge_flags(old: u64, cf: bool, pf: bool, af: bool, zf: bool, sf: bool, of: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firmware_tests_flash_byte_without_writing() {
+        let decoded = decode_mmio_bits(&[0x41, 0xf6, 0x45, 0x04, 0x08], 64).unwrap();
+        assert_eq!(decoded.len, 5);
+        assert_eq!(
+            decoded.op,
+            MmioOp::Alu {
+                digit: 4,
+                width: 1,
+                rhs: AluRhs::Imm(8),
+                reg_dest: false,
+                write: false,
+            }
+        );
+        assert!(decode_mmio_bits(&[0xf6, 0x10, 8], 64).is_err());
+    }
 
     #[test]
     fn decodes_mov_eax_indirect() {

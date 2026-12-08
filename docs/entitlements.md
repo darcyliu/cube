@@ -32,17 +32,12 @@ Run the VMM as root so vmnet shared-mode can start:
 
 ```sh
 make all
-sudo ./target/debug/vmm \
-  --uefi firmware/OVMF_CODE.fd \
-  --disk freebsd-installed.img \
-  --cpus 2 \
-  --ram 1024 \
-  --net vmnet
+sudo make sudo-freebsd-zfs-uefi DISK=freebsd-installed.img
 ```
 
-In-process `--net vmnet` installs a small PF NAT anchor (`com.apple/vmm`) so
-the guest subnet `192.168.18.0/24` can reach the internet via your default
-interface. See [networking.md](networking.md).
+That target also installs a small PF NAT anchor (`com.apple/cube`) so the guest
+subnet `192.168.18.0/24` can reach the internet via your default interface.
+See [networking.md](networking.md).
 
 If you start without sudo and `--net vmnet` fails, the VMM exits with an error.
 Re-run under sudo (or with an authorized networking signature). For offline
@@ -56,7 +51,7 @@ Build as your user, start the service once, then boot without sudo:
 ```sh
 make all
 make vmnet-service
-./target/debug/vmm --uefi --disk freebsd-installed.img --net vmnet-proxy
+./target/debug/cube --uefi --disk freebsd-installed.img --net vmnet-proxy
 ```
 
 `--net vmnet` is still the in-process shared interface and still needs root.
@@ -64,10 +59,10 @@ make vmnet-service
 process, so they need root for the same reason, and they do not install PF NAT.
 `--net vmnet-proxy` only talks to the socket. Do not sudo a proxy guest: the
 service rejects uid 0. A second guest needs its own `--mac`.
-`python3 -B scripts/verify.py --suite full` boots the FreeBSD amd64 installer
-with `--net vmnet-proxy`. Run it as your user. In-process vmnet and bridge are
-the `sudo ./target/debug/vmm ... --net vmnet` and `--net bridge:en0` commands
-above, not extra suite flags. See [verification.md](verification.md).
+`scripts/verify.py --suite full` covers the proxy. In-process vmnet is
+`sudo python3 scripts/verify.py --suite full --sudo --keep-root`, and
+in-process bridge is `--bridge en0 --keep-root` on that same command. See
+[verification.md](verification.md).
 
 ## Optional: Developer ID + vm.networking
 
@@ -75,18 +70,44 @@ If you obtain the restricted capability:
 
 1. Use `entitlements.networking.plist` (not the ad-hoc `entitlements.plist`).
 2. Set `IDENTITY`, `PROFILE`, and `BUNDLE_ID`, then run `make sign-networking`
-   (builds/signs `dist/Fvmm.app` with the profile embedded).
+   (builds/signs `dist/CubeVMnet.app` with the profile embedded).
 3. Confirm:
 
 ```sh
 codesign -d --entitlements - --xml "$VMM_BIN" | plutil -p -
 ```
 
-You should see both entitlements as `true`. Then
-`./target/debug/vmm --uefi firmware/OVMF_CODE.fd --disk freebsd-installed.img --cpus 2 --net vmnet`
-can work without sudo.
+You should see both entitlements as `true`. Then `make freebsd-zfs-uefi …
+--net vmnet` can work without sudo.
 
 ## Related
 
 - `--net vmnet|vmnet-proxy|bridge[:iface]|mock|none` CLI — [networking.md](networking.md)
-- Installer smoke — [freebsd_amd64.md](freebsd_amd64.md) and [verification.md](verification.md)
+- Full-suite network modes — [verification.md](verification.md)
+- UEFI ZFS boot — [freebsd_zfs_runbook.md](freebsd_zfs_runbook.md)
+
+## DMG distribution signing
+
+`make dmg` requires a **Developer ID Application** certificate and a Developer ID
+provisioning profile granting VM Networking. By default it uses
+`Cube_Dist.provisionprofile`. The certificate must be one of the exact
+`DeveloperCertificates` embedded in that profile; sharing a Team ID is not enough.
+The signing script validates both entitlement files, expiration, profile type,
+and certificate membership. Distribution signing failures stop the build instead
+of falling back to ad-hoc signing. The packaging script also validates the actual
+signatures and embedded profiles in both Cube.app and its cube.app helper.
+
+If the error says “No matching signing identity authorized by profile”, regenerate
+the Developer ID profile in the Apple Developer account with the installed
+Developer ID Application certificate selected, then replace
+`Cube_Dist.provisionprofile`. Alternatively, install the certificate and private key
+already authorized by the profile. Do not substitute an Apple Distribution or
+Mac App Store profile.
+
+```sh
+security find-identity -v -p codesigning
+make dmg PROFILE=/path/to/updated.provisionprofile
+```
+
+Apple documents the certificate/profile relationship in
+[TN3125](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles).

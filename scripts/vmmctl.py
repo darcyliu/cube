@@ -74,35 +74,40 @@ def ensure_control_root(control):
 def launch_spec(config_path, state_dir, args):
     config = read_config(config_path)
     base = config_path.parent
-    binary = path_from(args.binary or config.get("binary", str(REPO / "target/debug/vmm")),
+    binary = path_from(args.binary or config.get("binary", str(REPO / "target/debug/cube")),
                        Path.cwd() if args.binary else base)
     require(Path(binary).is_file(), f"VMM binary does not exist: {binary}")
     boot = config.get("boot", {})
     require(isinstance(boot, dict), "boot must be an object")
     mode = boot.get("mode")
-    require(mode in ("uefi", "freebsd"), "boot.mode must be uefi or freebsd")
-    command = [binary]
-    if mode == "uefi":
-        command += ["--uefi", path_from(boot.get("firmware"), base)]
+    require(mode == "uefi", "x86 boot.mode must be uefi")
+    require(not ({"kernel", "multiuser", "modules", "root", "bootargs"} & boot.keys()),
+            "direct kernel options are unsupported for x86 UEFI boot")
+    command = [binary, "--uefi"]
+    if "firmware" in boot:
+        command.append(path_from(boot["firmware"], base))
     else:
-        command += ["--freebsd", path_from(boot.get("kernel"), base)]
-        if boot.get("multiuser", True):
-            command += ["--multiuser"]
-    if "root" in boot:
-        require(isinstance(boot["root"], str) and boot["root"], "boot.root must be nonempty")
-        command += ["--root", boot["root"]]
-    if "bootargs" in boot:
-        require(isinstance(boot["bootargs"], str), "boot.bootargs must be a string")
-        command += ["--bootargs", boot["bootargs"]]
-    modules = boot.get("modules", [])
-    require(isinstance(modules, list), "boot.modules must be a list")
-    for module in modules:
-        command += ["--module", path_from(module, base)]
+        command.append(str(REPO / "firmware" / "OVMF_CODE.fd"))
     ram = args.ram if args.ram is not None else config.get("ram_mb", 1024)
     cpus = args.cpus if args.cpus is not None else config.get("cpus", 1)
-    require(type(ram) is int and 128 <= ram <= 65536, "ram_mb must be 128–65536")
+    require(type(ram) is int and 128 <= ram <= 64512, "ram_mb must be 128–64512")
     require(type(cpus) is int and 1 <= cpus <= 16, "cpus must be 1–16")
     command += ["--ram", str(ram), "--cpus", str(cpus)]
+    gpu = config.get("gpu")
+    if gpu is not None:
+        require(gpu in ("simple", "virtio", "none"), "gpu must be simple, virtio, or none")
+        command += ["--gpu", gpu]
+    if "balloon_control" in config:
+        command += ["--balloon-control", path_from(config["balloon_control"], base)]
+    if "balloon_target_mb" in config:
+        target = config["balloon_target_mb"]
+        require(type(target) is int and 0 <= target < ram, "balloon_target_mb must be smaller than guest RAM")
+        command += ["--balloon-target", str(target)]
+    for key, flag in (("blk_queues", "--blk-queues"), ("net_queue_pairs", "--net-queue-pairs")):
+        if key in config:
+            count = config[key]
+            require(type(count) is int and 1 <= count <= 16, f"{key} must be 1–16")
+            command += [flag, str(count)]
 
     disks = args.disk if args.disk is not None else config.get("disks", [])
     require(isinstance(disks, list) and disks, "disks must be a nonempty list")
@@ -132,6 +137,10 @@ def launch_spec(config_path, state_dir, args):
                     for tag, path in items] if cli_shares is not None or cli_rw is not None
                    else config.get("shares", []))
     require(isinstance(share_items, list), "shares must be a list")
+    transport = config.get("share_transport", "9p")
+    require(transport in ("9p", "virtiofs"), "invalid share_transport")
+    if transport == "virtiofs":
+        command += ["--share-transport", transport]
     shares, tags = [], set()
     for item in share_items:
         require(isinstance(item, dict), "each share must be an object")
@@ -142,10 +151,13 @@ def launch_spec(config_path, state_dir, args):
         require(type(ro) is bool, "share read_only must be a boolean")
         path = path_from(item.get("path"), Path.cwd() if cli_shares is not None or cli_rw is not None else base)
         require(Path(path).is_dir(), "share directory does not exist: " + path)
+        if transport == "virtiofs":
+            require(ro and len(tag) <= 35, "virtiofs requires a read-only share and tag of at most 35 bytes")
         tags.add(tag)
         shares.append({"tag": tag, "path": path, "read_only": ro})
         command += ["--share" if ro else "--share-rw", tag, path]
-    require(max(0, len(disks) - 1) + len(shares) <= 64, "too many disks/shared folders")
+    require(len(disks) <= 6, "x86 supports at most six disks")
+    require(len(shares) <= 8, "x86 supports at most eight shared folders")
 
     network = config.get("network", {})
     require(isinstance(network, dict), "network must be an object")
@@ -286,7 +298,7 @@ def guest_shutdown(proc, spec, state_dir, timeout, force_after):
         return {"ok": False, "error": "guest shutdown timed out; VM is still running",
                 "ssh": result.stderr[-500:]}
     log = (state_dir / "vmm.log").read_text(errors="replace")
-    graceful = code == 0 and "Guest requested PSCI SYSTEM_OFF" in log
+    graceful = code == 0 and "[Cube] PM1 shutdown" in log
     return {"ok": graceful, "result": "guest-poweroff" if graceful else "guest-exit-error",
             "exit_code": code, "ssh": result.stderr[-500:]}
 

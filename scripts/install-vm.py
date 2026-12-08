@@ -28,9 +28,9 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import subprocess
 import sys
+from typing import Optional
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / "scripts"
@@ -58,14 +58,14 @@ class Install:
     version: str
     base: str
     unattended: bool
-    desktop: str | None
+    desktop: Optional[str]
     name: str
     dest: Path
     disk_gib: int
     ram: int
     cpus: int
     hostname: str
-    hint: str | None
+    hint: Optional[str]
 
 
 def resolve_version(version):
@@ -95,11 +95,11 @@ def specification(version="14.4", unattended=False, desktop=None, name=None,
     if not isinstance(disk_gib, int) or not 1 <= disk_gib <= 2048:
         raise ValueError("disk size must be 1–2048 GiB")
     if ram is None:
-        ram = 4096 if desktop else 1024
+        ram = 3072 if desktop else 1024
     if cpus is None:
         cpus = 4 if desktop else 2
-    if not isinstance(ram, int) or not 128 <= ram <= 65536:
-        raise ValueError("ram must be 128–65536 MiB")
+    if not isinstance(ram, int) or not 128 <= ram <= 64512:
+        raise ValueError("ram must be 128–64512 MiB")
     if not isinstance(cpus, int) or not 1 <= cpus <= 16:
         raise ValueError("cpus must be 1–16")
     if hostname is None:
@@ -110,14 +110,14 @@ def specification(version="14.4", unattended=False, desktop=None, name=None,
     hint = None
     if not unattended and version.startswith("15"):
         hint = ("FreeBSD 15 disc1 installs the base system from packages. "
-                "In bsdinstall choose Packages and the offline set, then Auto (UFS) on vtbd0.")
+                "In bsdinstall choose Packages and the offline set, then Auto (UFS) on vtbd1.")
     return Install(version, base, unattended, desktop, name, (root / name).resolve(),
                    disk_gib, ram, cpus, hostname, hint)
 
 
 def iso_location(version):
-    filename = f"FreeBSD-{version}-RELEASE-arm64-aarch64-disc1.iso"
-    url = ("https://download.freebsd.org/releases/arm64/aarch64/ISO-IMAGES/"
+    filename = f"FreeBSD-{version}-RELEASE-amd64-disc1.iso"
+    url = ("https://download.freebsd.org/releases/amd64/amd64/ISO-IMAGES/"
            f"{version}/{filename}")
     return filename, url
 
@@ -165,6 +165,7 @@ def command(spec, iso, binary, *, password="root", root_password_file=None,
             "--disk", str(spec.dest / "installed.img"),
             "--size", f"{spec.disk_gib}g", "--cpus", str(spec.cpus),
             "--ram", str(spec.ram), "--vmm", binary]
+    argv += ["--efi-vars", str(spec.dest / "efi-vars.fd")]
     if spec.unattended:
         argv += ["--hostname", spec.hostname, "--password", password,
                  "--base", spec.base, "--seed", str(spec.dest / "seed.iso")]
@@ -197,8 +198,7 @@ def direct_start(spec, binary, sudo=False, display="1280x800"):
     """Foreground vmm command matching the saved config's boot."""
     parts = ["sudo"] if sudo else []
     parts += [shlex.quote(str(binary)),
-              "--freebsd", shlex.quote(str(spec.dest / "boot" / "kernel" / "kernel")),
-              "--multiuser",
+              "--uefi", "--efi-vars", shlex.quote(str(spec.dest / "efi-vars.fd")),
               "--disk", shlex.quote(str(spec.dest / "installed.img")),
               "--ram", str(spec.ram), "--cpus", str(spec.cpus),
               "--net", "vmnet" if sudo else "vmnet-proxy",
@@ -212,7 +212,8 @@ def vm_config(spec, binary, identity=None, sudo=False):
     config = {
         "name": spec.name,
         "binary": str(binary),
-        "boot": {"mode": "freebsd", "kernel": "boot/kernel/kernel", "multiuser": True},
+        "boot": {"mode": "uefi"},
+        "efi_vars": "efi-vars.fd",
         "disks": [{"path": "installed.img"}],
         "ram_mb": spec.ram,
         "cpus": spec.cpus,
@@ -224,18 +225,7 @@ def vm_config(spec, binary, identity=None, sudo=False):
     return config
 
 
-def install_kernel(source_root, dest):
-    source = source_root / ".iso-boot" / "boot" / "kernel" / "kernel"
-    if not source.is_file():
-        raise RuntimeError(f"installer did not extract a kernel: {source}")
-    target = dest / "boot" / "kernel" / "kernel"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, target)
-    return target
-
-
-def write_result(spec, binary, iso, identity, source_root=REPO, sudo=False):
-    install_kernel(source_root, spec.dest)
+def write_result(spec, binary, iso, identity, sudo=False):
     config_path = spec.dest / f"{spec.name}.json"
     config_path.write_text(json.dumps(vm_config(spec, binary, identity, sudo), indent=2) + "\n")
     source = {"version": spec.version, "base": spec.base, "desktop": spec.desktop,
@@ -256,11 +246,11 @@ def main(argv=None):
     parser.add_argument("--name", help="VM name and directory name (default: freebsd-14-4, or freebsd-15-1-plasma)")
     parser.add_argument("--dest", type=Path, help="parent directory for the VM (default: ~/VMs)")
     parser.add_argument("--iso", type=Path, help="use this disc1 ISO instead of downloading --version")
-    parser.add_argument("--binary", type=Path, help="signed vmm binary (default: target/debug/vmm)")
+    parser.add_argument("--binary", type=Path, help="signed vmm binary (default: target/debug/cube)")
     parser.add_argument("--cache-dir", type=Path,
                         default=Path.home() / "Library/Caches/vmm")
     parser.add_argument("--disk-gib", type=int, default=20)
-    parser.add_argument("--ram", type=int, help="MiB; default 1024, or 4096 with --desktop")
+    parser.add_argument("--ram", type=int, help="MiB; default 1024, or 3072 with --desktop")
     parser.add_argument("--cpus", type=int, help="default 2, or 4 with --desktop")
     parser.add_argument("--hostname")
     parser.add_argument("--password", help="root password for an unattended base install (default: root)")
@@ -306,7 +296,7 @@ def main(argv=None):
                 raise ValueError(f"desktop password file does not exist: {desktop_file}")
         if spec.dest.exists():
             raise ValueError(f"destination already exists: {spec.dest}")
-        binary = (args.binary or (REPO / "target/debug/vmm")).expanduser().resolve()
+        binary = (args.binary or (REPO / "target/debug/cube")).expanduser().resolve()
         if not os.access(binary, os.X_OK):
             raise ValueError(f"VMM binary is missing or not executable: {binary}. Run make all first.")
         iso = args.iso.expanduser().resolve() if args.iso else None
@@ -327,7 +317,6 @@ def main(argv=None):
     spec.dest.parent.mkdir(parents=True, exist_ok=True)
     if spec.desktop:
         print("Package installation uses the guest network and can take a long time.", flush=True)
-        os.execvp(argv[0], argv)
     if spec.hint:
         print(spec.hint, flush=True)
     spec.dest.mkdir(parents=True, exist_ok=True)

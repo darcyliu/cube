@@ -78,16 +78,43 @@ class ManagerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate share"):
             vmmctl.launch_spec(path, self.state / "first", args)
 
+    def test_virtiofs_and_queue_counts_reach_the_binary(self):
+        path = self.config("first", 5901)
+        config = json.loads(path.read_text())
+        config.update(share_transport="virtiofs", shares=[{"tag": "host", "path": "."}],
+                      blk_queues=2, net_queue_pairs=2)
+        path.write_text(json.dumps(config))
+        command = vmmctl.launch_spec(path, self.state / "first", self.options())["command"]
+        for flag, value in (("--share-transport", "virtiofs"), ("--blk-queues", "2"),
+                            ("--net-queue-pairs", "2")):
+            self.assertEqual(command[command.index(flag) + 1], value)
+        config["shares"][0]["read_only"] = False
+        path.write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            vmmctl.launch_spec(path, self.state / "first", self.options())
+
+    def test_rejects_unsupported_x86_configurations(self):
+        path = self.config("first", 5901)
+        config = json.loads(path.read_text())
+        for overrides, message in [
+            ({"boot": {"mode": "freebsd"}}, "must be uefi"),
+            ({"ram_mb": 64513}, "64512"),
+            ({"shares": [{"tag": tag, "path": "."} for tag in "abcdefghi"]}, "eight shared"),
+        ]:
+            path.write_text(json.dumps({**config, **overrides}))
+            with self.assertRaisesRegex(ValueError, message):
+                vmmctl.launch_spec(path, self.state / "first", self.options())
+
     def test_config_paths_and_command_line_overrides(self):
         config = self.config("first", 5901)
         options = self.options()
-        options.ram = 4096
+        options.ram = 3072
         options.cpus = 4
         options.net = "none"
         options.vnc = "127.0.0.1:5999"
         spec = vmmctl.launch_spec(config, self.state / "first", options)
         command = spec["command"]
-        self.assertEqual(command[command.index("--ram") + 1], "4096")
+        self.assertEqual(command[command.index("--ram") + 1], "3072")
         self.assertEqual(command[command.index("--cpus") + 1], "4")
         self.assertEqual(command[command.index("--net") + 1], "none")
         self.assertEqual(command[command.index("--vnc") + 1], "127.0.0.1:5999")
@@ -168,7 +195,7 @@ class ManagerTests(unittest.TestCase):
         self.assertIn("no guest SSH shutdown configured", response["error"])
         self.assertIsNotNone(vmmctl.live_status(self.state / "first"))
 
-    def test_shutdown_requires_psci_poweroff_and_timeout_is_explicit(self):
+    def test_shutdown_requires_acpi_poweroff_and_timeout_is_explicit(self):
         shutdown = {"host": "127.0.0.1", "port": 2222, "user": "root",
                     "identity_file": str(self.base / "key")}
         spec = {"shutdown": shutdown, "sudo": False}
@@ -186,7 +213,7 @@ class ManagerTests(unittest.TestCase):
 
         with patch.object(vmmctl.subprocess, "run", return_value=
                           subprocess.CompletedProcess([], 255, "", "connection closed")):
-            (directory / "vmm.log").write_text("Guest requested PSCI SYSTEM_OFF\n")
+            (directory / "vmm.log").write_text("[Cube] PM1 shutdown\n")
             result = vmmctl.guest_shutdown(FakeProc(0), spec, directory, 5, False)
             self.assertEqual(result["result"], "guest-poweroff")
             (directory / "vmm.log").write_text("host stopped\n")

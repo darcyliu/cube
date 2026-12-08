@@ -4,14 +4,14 @@
 //! Viewer (`brew install --cask tigervnc-viewer`) if Screen Sharing drops.
 
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::devices::usb::xhci::XhciController;
+use crate::devices::virtio::input::HostInput;
 use crate::memory::GuestMemory;
 
 use super::{FramebufferConfig, Ramfb, keysym};
@@ -106,7 +106,7 @@ impl Drop for VncServer {
 struct SessionInput {
     keys: BTreeSet<u16>,
     position: (u16, u16),
-    usb: Option<Arc<Mutex<XhciController>>>,
+    usb: Option<Arc<dyn HostInput>>,
 }
 
 impl SessionInput {
@@ -120,7 +120,7 @@ impl SessionInput {
             return;
         };
         // Poisoned lock: keep delivering. Do not touch PciHost here.
-        lock_xhci(usb).key_event(code, down);
+        usb.key_event(code, down);
     }
 
     fn pointer(&mut self, x: u16, y: u16, buttons: u8) {
@@ -128,7 +128,7 @@ impl SessionInput {
         let Some(usb) = &self.usb else {
             return;
         };
-        lock_xhci(usb).pointer_event(x, y, buttons);
+        usb.pointer_event(x, y, buttons);
     }
 }
 
@@ -141,16 +141,12 @@ impl Drop for SessionInput {
     }
 }
 
-fn lock_xhci(usb: &Mutex<XhciController>) -> std::sync::MutexGuard<'_, XhciController> {
-    usb.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// One session at a time. The listener is loopback-only and unauthenticated.
 pub fn spawn(
     mem: Arc<GuestMemory>,
     fb: Arc<Ramfb>,
     bind: SocketAddr,
-    usb: Option<Arc<Mutex<XhciController>>>,
+    usb: Option<Arc<dyn HostInput>>,
 ) -> Result<VncServer, String> {
     if !bind.ip().is_loopback() {
         return Err(
@@ -219,7 +215,7 @@ fn handle_client(
     mem: Arc<GuestMemory>,
     ramfb: Arc<Ramfb>,
     stop: Arc<AtomicBool>,
-    usb: Option<Arc<Mutex<XhciController>>>,
+    usb: Option<Arc<dyn HostInput>>,
 ) -> Result<(), String> {
     let mut input = SessionInput {
         keys: BTreeSet::new(),
@@ -367,7 +363,8 @@ fn handle_client(
                 }
                 let read_started = Instant::now();
                 // Config lock is not held across this copy or the socket write.
-                mem.read(session_fb.gpa, &mut fb_buf)
+                ramfb
+                    .read_pixels(&mem, session_fb, &mut fb_buf)
                     .map_err(|e| format!("FB read: {e}"))?;
                 metrics.read_time += read_started.elapsed();
                 metrics.read_bytes += session_fb.pixel_bytes() as u64;
@@ -558,7 +555,7 @@ fn changed_rect(rect: Rect, stride: usize, pixels: &[u8], previous: &[u8]) -> Re
 }
 
 fn send_raw_update(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     fb: FramebufferConfig,
     pixels: &[u8],
     format: PixelFormat,
@@ -568,6 +565,8 @@ fn send_raw_update(
         stream.write_all(&[0, 0, 0, 0]).map_err(|e| e.to_string())?;
         return Ok(4);
     }
+    // Batch scanlines into bounded writes, then flush each update for low latency.
+    let mut stream = BufWriter::with_capacity(64 * 1024, stream);
     let mut hdr = Vec::with_capacity(16);
     hdr.push(0);
     hdr.push(0);
@@ -672,6 +671,53 @@ mod tests {
             }
         );
         assert_eq!(changed_rect(rect, 16, &pixels, &pixels).height, 0);
+    }
+
+    #[test]
+    fn raw_updates_batch_rows_and_flush_the_complete_message() {
+        #[derive(Default)]
+        struct CountingWriter {
+            bytes: Vec<u8>,
+            writes: usize,
+            flushes: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+        let fb = FramebufferConfig {
+            width: 64,
+            height: 64,
+            stride: 256,
+            gpa: 0,
+            reg_size: 16384,
+        };
+        let pixels = vec![0x42; 64 * 64 * 4];
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+        };
+        let mut writer = CountingWriter::default();
+        let sent = send_raw_update(&mut writer, fb, &pixels, PixelFormat::native(), rect).unwrap();
+        assert_eq!(sent, 16 + pixels.len());
+        assert_eq!(writer.bytes.len(), sent);
+        assert_eq!(writer.writes, 1);
+        assert_eq!(writer.flushes, 1);
+        assert_eq!(&writer.bytes[..4], &[0, 0, 0, 1]);
+        assert!(
+            writer.bytes[16..]
+                .chunks_exact(4)
+                .all(|p| p == [0x42, 0x42, 0x42, 0])
+        );
     }
 
     #[test]

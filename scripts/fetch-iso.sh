@@ -13,25 +13,25 @@ cleanup() {
   rm -f "$partial"
 }
 trap cleanup EXIT
-echo "[VMM] Reading $SUM ..."
+echo "[Cube] Reading $SUM ..."
 curl -fL --retry 3 --retry-delay 2 -o "$tmp/$SUM" "$BASE/$SUM"
 want="$(awk -v iso="$ISO" '$1=="SHA256" && $2=="(" iso ")" { print $NF; exit }' "$tmp/$SUM")"
 if [[ -z "${want}" ]]; then
   echo "$SUM has no SHA256 entry for $ISO" >&2
   exit 1
 fi
-echo "[VMM] SHA256 $want"
+echo "[Cube] SHA256 $want"
 if [[ -f "$ISO" ]]; then
   got="$(shasum -a 256 "$ISO" | awk '{print $1}')"
   if [[ "$got" == "$want" ]]; then
-    echo "[VMM] $ISO already present."
+    echo "[Cube] $ISO already present."
     trap - EXIT
     rm -rf "$tmp"
     exit 0
   fi
-  echo "[VMM] $ISO SHA256 mismatch (got $got); re-downloading." >&2
+  echo "[Cube] $ISO SHA256 mismatch (got $got); re-downloading." >&2
 fi
-echo "[VMM] Downloading $ISO from $BASE/ ..."
+echo "[Cube] Downloading $ISO from $BASE/ ..."
 curl -fL --retry 3 --retry-delay 2 -o "$partial" "$BASE/$ISO"
 got="$(shasum -a 256 "$partial" | awk '{print $1}')"
 if [[ "$got" != "$want" ]]; then
@@ -41,4 +41,4 @@ fi
 mv "$partial" "$ISO"
 trap - EXIT
 rm -rf "$tmp"
-echo "[VMM] Wrote $ISO ($(wc -c < "$ISO" | tr -d ' ') bytes)"
+echo "[Cube] Wrote $ISO ($(wc -c < "$ISO" | tr -d ' ') bytes)"

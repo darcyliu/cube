@@ -322,8 +322,8 @@ Rebuild/run:
 
 ```bash
 CARGO_TARGET_DIR=/tmp/vmm-target-darcy cargo build
-./target/debug/vmm --freebsd --vnc 127.0.0.1:5901
-# or with CARGO_TARGET_DIR: /tmp/vmm-target-darcy/debug/vmm ...
+./target/debug/cube --freebsd --vnc 127.0.0.1:5901
+# or with CARGO_TARGET_DIR: /tmp/cube-target-darcy/debug/cube ...
 ```
 
 ## Verified fixes and current scope
@@ -356,8 +356,8 @@ The first implementation had several independent failures:
 
 ```sh
 CARGO_TARGET_DIR=/tmp/vmm-gui-fix cargo build
-codesign --force --sign - --entitlements entitlements.plist /tmp/vmm-gui-fix/debug/vmm
-/tmp/vmm-gui-fix/debug/vmm --freebsd .iso-boot/boot/kernel/kernel \
+codesign --force --sign - --entitlements entitlements.plist /tmp/cube-gui-fix/debug/cube
+/tmp/cube-gui-fix/debug/cube --freebsd .iso-boot/boot/kernel/kernel \
   --net none --vnc 127.0.0.1:5999
 ```
 

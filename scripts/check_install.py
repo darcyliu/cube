@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Disposable FreeBSD UFS or UEFI/ZFS install, boot, and reboot regression.
 
-Requires Apple Silicon macOS, a signed VMM, and an ARM64 disc1 ISO.
+Requires Intel macOS, a signed VMM, OVMF and an amd64 disc1 ISO.
 SSH checks use --net vmnet-proxy and the running vmnet service. Pass --sudo
 for in-process --net vmnet, or --net bridge[:IFACE] for in-process bridge.
 Either re-runs this script as root.
@@ -98,7 +98,7 @@ def desktop_username(value):
 
 def guest_net(sudo, requested):
     mode = "vmnet" if sudo and requested is None else (requested or "vmnet-proxy")
-    iface = mode.removeprefix("bridge:")
+    iface = mode[len("bridge:"):] if mode.startswith("bridge:") else mode
     valid = mode in ("vmnet-proxy", "vmnet", "bridge") or (
         mode.startswith("bridge:") and iface != mode
         and re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,15}", iface) is not None)
@@ -126,8 +126,7 @@ def direct_command(args, directory):
     """Foreground vmm command for a retained desktop, using the reuse ports."""
     parts = ["sudo"] if in_process_net(args.net_mode) else []
     parts += [shlex.quote(str(args.binary)),
-              "--freebsd", shlex.quote(str(directory / "boot" / "kernel" / "kernel")),
-              "--multiuser",
+              "--uefi", "--efi-vars", shlex.quote(str(directory / "efi-vars.fd")),
               "--disk", shlex.quote(str(directory / "installed.img")),
               "--ram", str(args.ram), "--cpus", str(args.cpus),
               "--net", args.net_mode,
@@ -142,7 +141,8 @@ def write_reuse_config(args, directory):
     config = {
         "name": directory.name,
         "binary": str(args.binary),
-        "boot": {"mode": "freebsd", "kernel": "boot/kernel/kernel", "multiuser": True},
+        "boot": {"mode": "uefi"},
+        "efi_vars": "efi-vars.fd",
         "disks": [{"path": "installed.img"}],
         "ram_mb": args.ram,
         "cpus": args.cpus,
@@ -226,15 +226,18 @@ class Machine:
             require(time.monotonic() < deadline, f"Timed out waiting for {description}")
             time.sleep(0.2)
 
-    def send(self, command, deadline):
+    def send_bytes(self, data, deadline):
         self.wait_for(lambda: not self.mailbox.exists(), deadline, "UART mailbox")
         pending = self.mailbox.with_suffix(".next")
-        pending.write_text(command + "\n")
+        pending.write_bytes(data)
         pending.replace(self.mailbox)
+
+    def send(self, command, deadline):
+        self.send_bytes((command + "\n").encode(), deadline)
 
     def powered_off(self, deadline):
         code = self.proc.wait(timeout=max(0.01, deadline - time.monotonic()))
-        require(code == 0 and "Guest requested PSCI SYSTEM_OFF" in self.text(),
+        require(code == 0 and "[Cube] PM1 shutdown" in self.text(),
                 f"Expected clean guest poweroff, exit={code}")
 
     def cleanup(self):
@@ -246,6 +249,34 @@ class Machine:
                 os.killpg(self.proc.pid, signal.SIGKILL)
                 self.proc.wait(timeout=10)
         self.log.close()
+
+
+def enter_installer_shell(vm, deadline):
+    vm.wait_for(lambda: "Autoboot in " in vm.text(True), deadline, "EFI loader menu")
+    vm.send_bytes(b"3", deadline)
+    vm.wait_for(lambda: "OK " in vm.text(True), deadline, "EFI loader prompt")
+    vm.send_bytes(b"set console=comconsole\r", deadline)
+    vm.wait_for(lambda: "set console=comconsole" in vm.text(True), deadline, "serial console")
+    vm.send_bytes(b"boot -s\r", deadline)
+    vm.wait_for(lambda: "RETURN for /bin/sh" in vm.text(True), deadline, "installer shell selection")
+    vm.send("", deadline)
+    vm.wait_for(lambda: re.search(r"(?:^|\s)(?:\S*root@\S*)?#(?:\s|$)", vm.text(True)),
+                deadline, "installer shell prompt")
+
+
+def install_from_menu(vm, filesystem, deadline):
+    enter_installer_shell(vm, deadline)
+    marker = "VMM_INSTALL_OK_" + secrets.token_hex(16)
+    # Keep the literal marker out of echoed terminal input.
+    encoded = escaped(marker)
+    load_zfs = "kldload /boot/kernel/zfs.ko && " if filesystem == "zfs" else ""
+    vm.send("mdmfs -s 64M md1 /tmp && mdmfs -s 64M md2 /var && "
+            "mount -t cd9660 /dev/vtbd2 /media && "
+            + load_zfs +
+            "bsdinstall script /media/installerconfig </dev/null && "
+            f"printf '\\n{encoded}\\n' && poweroff", deadline)
+    vm.wait_for(lambda: line_present(vm.text(True), marker), deadline, "installer success result")
+    vm.powered_off(deadline)
 
 
 def run(args, directory):
@@ -272,7 +303,6 @@ def run(args, directory):
                  "--output", directory / "seed.iso", "--ssh-key", key.with_suffix(".pub"),
                  "--hostname", "vmm-install-test", "--password", password,
                  "--filesystem", args.filesystem, "--base", args.base])
-        command(["tar", "-xf", args.iso, "-C", directory, "boot/kernel/kernel"])
         disk = directory / "installed.img"
         # Exclusive creation, always inside our newly allocated private directory.
         with disk.open("xb") as output:
@@ -280,27 +310,15 @@ def run(args, directory):
         common = ["--disk", disk,
                   "--ram", args.ram, "--cpus", args.cpus,
                   "--efi-vars", directory / "efi-vars.fd"]
-        vm = Machine(args.binary, directory, "install", [*common,
-            "--freebsd", directory / "boot/kernel/kernel", "--net", "none",
-            "--disk", str(directory / "seed.iso") + ",ro", "--cdrom", args.iso,
-            "--root", "cd9660:/dev/vtbd2"])
+        boot = ["--uefi", args.firmware]
+        # Keep media extraction on one vCPU; installed boots use the requested topology.
+        install_args = ["--disk", disk, "--ram", args.ram, "--cpus", 1,
+                        "--efi-vars", directory / "efi-vars.fd"]
+        vm = Machine(args.binary, directory, "install", [*install_args, *boot, "--net", "none",
+            "--cdrom", args.iso, "--disk", str(directory / "seed.iso") + ",ro"])
         machines.append(vm)
         deadline = time.monotonic() + args.install_timeout
-        vm.wait_for(lambda: "RETURN for /bin/sh" in vm.text(True), deadline, "installer shell selection")
-        vm.send("", deadline)
-        vm.wait_for(lambda: re.search(r"(?:^|\s)(?:\S*root@\S*)?#(?:\s|$)", vm.text(True)),
-                    deadline, "installer shell prompt")
-        marker = "VMM_INSTALL_OK_" + secrets.token_hex(16)
-        # Keep the literal marker out of echoed terminal input.
-        encoded = escaped(marker)
-        load_zfs = "kldload /boot/kernel/zfs.ko && " if args.filesystem == "zfs" else ""
-        vm.send("mdmfs -s 64M md1 /tmp && mdmfs -s 64M md2 /var && "
-                "mount -t cd9660 /dev/vtbd1 /media && "
-                + load_zfs +
-                "bsdinstall script /media/installerconfig </dev/null && "
-                f"printf '\\n{encoded}\\n' && poweroff", deadline)
-        vm.wait_for(lambda: line_present(vm.text(True), marker), deadline, "installer success result")
-        vm.powered_off(deadline)
+        install_from_menu(vm, args.filesystem, deadline)
         print("PASS unattended installation and clean poweroff", flush=True)
         if args.skip_verify and not args.desktop:
             print("Skipped boot, reboot, and cold-start verification", flush=True)
@@ -317,8 +335,6 @@ def run(args, directory):
         vnc_port = reservations[1].getsockname()[1] if args.desktop else None
         for reservation in reservations:
             reservation.close()
-        boot = ["--uefi", args.firmware] if args.filesystem == "zfs" else [
-            "--freebsd", directory / "boot/kernel/kernel", "--multiuser"]
         network = (["--net", "none"] if args.console_only
                    else ["--net", args.net_mode, "--ssh-port", port])
         display = (["--vnc", f"127.0.0.1:{vnc_port}", "--display", args.display]
@@ -550,13 +566,13 @@ def run(args, directory):
                 "Could not read guest boot time")
         access = "console" if args.console_only else "SSH"
         print(f"PASS installed disk boots without media and executes {access} commands", flush=True)
-        reset_count = vm.text().count("Guest requested PSCI SYSTEM_RESET")
+        reset_count = vm.text().count("[Cube] port 0xCF9 reset")
         boot_banner = "The FreeBSD Project."
         boot_count = vm.text().count(boot_banner)
         deadline = time.monotonic() + args.reboot_timeout
-        # SSH can disconnect before reporting success; require PSCI reset instead.
+        # SSH can disconnect before reporting success; require chipset reset instead.
         execute("/sbin/shutdown -r now", deadline)
-        vm.wait_for(lambda: vm.text().count("Guest requested PSCI SYSTEM_RESET") > reset_count,
+        vm.wait_for(lambda: vm.text().count("[Cube] port 0xCF9 reset") > reset_count,
                     deadline, "guest reboot")
         if args.console_only:
             # The VMM recreates/truncates its serial log on reset. Wait for the
@@ -645,7 +661,7 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--iso", required=True, type=Path)
     parser.add_argument("--filesystem", choices=("ufs", "zfs"), default="ufs")
-    parser.add_argument("--firmware", type=Path, help="EDK2 firmware required for ZFS")
+    parser.add_argument("--firmware", type=Path, default=Path(__file__).resolve().parents[1] / "firmware/OVMF_CODE.fd", help="Intel OVMF code image")
     parser.add_argument("--console-only", action="store_true", help="offline UART checks instead of SSH/vmnet")
     parser.add_argument("--sudo", action="store_true",
                         help="re-run as root and use in-process vmnet instead of vmnet-proxy")
@@ -703,8 +719,6 @@ def main():
         except (OSError, UnicodeError, RuntimeError) as error:
             parser.error(str(error))
         setattr(args, field, path)
-    if args.filesystem == "zfs" and not args.firmware:
-        parser.error("--filesystem zfs requires --firmware")
     if args.desktop and args.console_only:
         parser.error("--desktop requires vmnet/SSH; omit --console-only")
     if args.console_only and (args.sudo or args.net):
@@ -717,7 +731,7 @@ def main():
     args.net_mode = mode
     if args.desktop and args.filesystem != "ufs":
         parser.error("--desktop currently requires --filesystem ufs")
-    for name in ("binary", "iso", *(["firmware"] if args.firmware else [])):
+    for name in ("binary", "iso", "firmware"):
         path = getattr(args, name).resolve()
         if not path.is_file():
             parser.error(f"{name} is not a file: {path}")

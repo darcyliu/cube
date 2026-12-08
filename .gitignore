@@ -1,4 +1,5 @@
 /target
+/dist
 /test-results/
 __pycache__/
 guest/*.o

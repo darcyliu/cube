@@ -18,6 +18,9 @@ impl Cmos {
         regs[0x0A] = 0x26;
         regs[0x0B] = 0x06;
         regs[0x0D] = 0x80;
+        let upper_units = ram_size.saturating_sub(crate::memory::LOW_RAM_LIMIT) >> 16;
+        regs[0x5b..0x5e].copy_from_slice(&upper_units.to_le_bytes()[..3]);
+        let ram_size = ram_size.min(crate::memory::LOW_RAM_LIMIT);
         let base = 640u16;
         regs[0x15] = base as u8;
         regs[0x16] = (base >> 8) as u8;

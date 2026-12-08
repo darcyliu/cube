@@ -31,10 +31,11 @@ pub fn build_with_prt(ncpus: u32, ram_size: u64, prt: &[(u32, u32)]) -> Firmware
     tables.extend_from_slice(&fadt);
     tables.extend_from_slice(&dsdt);
     tables.extend_from_slice(&madt);
-    checksum_table(&mut tables, 0);
-    checksum_table(&mut tables, fadt_off);
-    checksum_table(&mut tables, dsdt_off);
-    checksum_table(&mut tables, madt_off);
+    // Checksum bytes stay 0. OVMF's CalculateCheckSum8 adds the current byte
+    // into the sum, so a finished checksum is stored back as 0 and the second
+    // pass rejects the table. QEMU clears the same byte in
+    // bios_linker_loader_add_checksum before the guest fills it in. Without
+    // that, FreeBSD never sees the MADT and panics in apic_init.
     let rsdp = build_rsdp();
     let loader = build_loader(&tables, fadt_off, dsdt_off, madt_off);
     FirmwareFiles {
@@ -52,6 +53,8 @@ pub fn e820_bytes(ram_size: u64) -> Vec<u8> {
 /// Carve `[reserved_base, reserved_base + reserved_len)` out of the high usable
 /// range. A zero length keeps the three-entry map `e820_bytes` has always returned.
 pub fn e820_reserving(ram_size: u64, reserved_base: u64, reserved_len: u64) -> Vec<u8> {
+    let upper = ram_size.saturating_sub(crate::memory::LOW_RAM_LIMIT);
+    let ram_size = ram_size.min(crate::memory::LOW_RAM_LIMIT);
     let mut out = Vec::with_capacity(80);
     push_e820(&mut out, 0, 640 * 1024, 1);
     push_e820(&mut out, 0xA_0000, 384 * 1024, 2);
@@ -63,12 +66,15 @@ pub fn e820_reserving(ram_size: u64, reserved_base: u64, reserved_len: u64) -> V
         && reserved_base < reserved_end;
     if !carve {
         push_e820(&mut out, high, ram_size.saturating_sub(high), 1);
-        return out;
+    } else {
+        push_e820(&mut out, high, reserved_base - high, 1);
+        push_e820(&mut out, reserved_base, reserved_len, 2);
+        if reserved_end < ram_size {
+            push_e820(&mut out, reserved_end, ram_size - reserved_end, 1);
+        }
     }
-    push_e820(&mut out, high, reserved_base - high, 1);
-    push_e820(&mut out, reserved_base, reserved_len, 2);
-    if reserved_end < ram_size {
-        push_e820(&mut out, reserved_end, ram_size - reserved_end, 1);
+    if upper > 0 {
+        push_e820(&mut out, crate::memory::HIGH_RAM_BASE, upper, 1);
     }
     out
 }
@@ -85,8 +91,7 @@ fn build_rsdp() -> Vec<u8> {
     r[9..15].copy_from_slice(OEM_ID);
     r[15] = 2;
     r[20..24].copy_from_slice(&36u32.to_le_bytes());
-    checksum_range(&mut r, 8, 0, 20);
-    checksum_range(&mut r, 32, 0, 36);
+    // Bytes 8 and 32 stay 0; the loader commands fill both checksums.
     r
 }
 
@@ -338,11 +343,13 @@ fn write_header(buf: &mut [u8], sig: [u8; 4], length: u32, rev: u8) {
     buf[32..36].copy_from_slice(&1u32.to_le_bytes());
 }
 
+#[cfg(test)]
 fn checksum_table(buf: &mut [u8], table: usize) {
     let len = u32::from_le_bytes(buf[table + 4..table + 8].try_into().unwrap()) as usize;
     checksum_range(buf, table + 9, table, len);
 }
 
+#[cfg(test)]
 fn checksum_range(buf: &mut [u8], at: usize, start: usize, len: usize) {
     buf[at] = 0;
     let sum = buf[start..start + len]
@@ -450,39 +457,53 @@ mod tests {
         (len, 1 + extra)
     }
 
+    fn assert_firmware_checksum(buf: &mut [u8], at: usize, start: usize, len: usize) {
+        assert_eq!(buf[at], 0);
+        checksum_range(buf, at, start, len);
+        assert_eq!(sum(&buf[start..start + len]), 0);
+    }
+
     #[test]
     fn tables_checksum_reset_and_pm_timer_agree() {
         let files = build(2, 128 << 20);
-        assert_eq!(sum(&files.rsdp[..20]), 0);
-        assert_eq!(sum(&files.rsdp), 0);
+        let mut rsdp = files.rsdp.clone();
+        assert_firmware_checksum(&mut rsdp, 8, 0, 20);
+        assert_firmware_checksum(&mut rsdp, 32, 0, 36);
         assert_eq!(&files.rsdp[..8], b"RSD PTR ");
         assert_eq!(
             u32::from_le_bytes(files.rsdp[16..20].try_into().unwrap()),
             0
         );
 
-        let fadt = files.tables.windows(4).position(|w| w == b"FACP").unwrap();
+        let mut tables = files.tables.clone();
+        let fadt = tables.windows(4).position(|w| w == b"FACP").unwrap();
         assert_eq!(
-            u32::from_le_bytes(files.tables[fadt + 4..fadt + 8].try_into().unwrap()),
+            u32::from_le_bytes(tables[fadt + 4..fadt + 8].try_into().unwrap()),
             276
         );
-        assert_eq!(sum(&files.tables[fadt..fadt + 276]), 0);
-        let pm_tmr = u32::from_le_bytes(files.tables[fadt + 76..fadt + 80].try_into().unwrap());
+        assert_eq!(tables[0 + 9], 0);
+        assert_eq!(tables[fadt + 9], 0);
+        checksum_table(&mut tables, 0);
+        checksum_table(&mut tables, fadt);
+        assert_eq!(sum(&tables[fadt..fadt + 276]), 0);
+        let pm_tmr = u32::from_le_bytes(tables[fadt + 76..fadt + 80].try_into().unwrap());
         assert_eq!(pm_tmr, pm_timer_port(PMBA_DEFAULT));
-        assert_eq!(files.tables[fadt + 116], 1);
+        assert_eq!(tables[fadt + 116], 1);
         assert_eq!(
-            u64::from_le_bytes(files.tables[fadt + 120..fadt + 128].try_into().unwrap()),
+            u64::from_le_bytes(tables[fadt + 120..fadt + 128].try_into().unwrap()),
             0xCF9
         );
-        assert_eq!(files.tables[fadt + 128], 0x06);
-        assert_eq!(files.tables[fadt + 109] & 0x02, 0x02);
-        assert_eq!(files.tables[fadt + 109] & 0x04, 0);
+        assert_eq!(tables[fadt + 128], 0x06);
+        assert_eq!(tables[fadt + 109] & 0x02, 0x02);
+        assert_eq!(tables[fadt + 109] & 0x04, 0);
 
-        let dsdt = files.tables.windows(4).position(|w| w == b"DSDT").unwrap();
+        let dsdt = tables.windows(4).position(|w| w == b"DSDT").unwrap();
         let dsdt_len =
-            u32::from_le_bytes(files.tables[dsdt + 4..dsdt + 8].try_into().unwrap()) as usize;
-        assert_eq!(sum(&files.tables[dsdt..dsdt + dsdt_len]), 0);
-        let aml = &files.tables[dsdt + 36..dsdt + dsdt_len];
+            u32::from_le_bytes(tables[dsdt + 4..dsdt + 8].try_into().unwrap()) as usize;
+        assert_eq!(tables[dsdt + 9], 0);
+        checksum_table(&mut tables, dsdt);
+        assert_eq!(sum(&tables[dsdt..dsdt + dsdt_len]), 0);
+        let aml = &tables[dsdt + 36..dsdt + dsdt_len];
         assert!(aml.windows(4).any(|w| w == b"_S5_"));
         assert!(!aml.windows(4).any(|w| w == b"_PRT"));
         assert_eq!(aml[20], 0x10);
@@ -490,11 +511,13 @@ mod tests {
         assert_eq!(21 + len, aml.len());
         assert!(n >= 1);
 
-        let madt = files.tables.windows(4).position(|w| w == b"APIC").unwrap();
+        let madt = tables.windows(4).position(|w| w == b"APIC").unwrap();
         let madt_len =
-            u32::from_le_bytes(files.tables[madt + 4..madt + 8].try_into().unwrap()) as usize;
-        assert_eq!(sum(&files.tables[madt..madt + madt_len]), 0);
-        let locals = files.tables[madt + 44..madt + madt_len]
+            u32::from_le_bytes(tables[madt + 4..madt + 8].try_into().unwrap()) as usize;
+        assert_eq!(tables[madt + 9], 0);
+        checksum_table(&mut tables, madt);
+        assert_eq!(sum(&tables[madt..madt + madt_len]), 0);
+        let locals = tables[madt + 44..madt + madt_len]
             .chunks(1)
             .filter(|c| c[0] == 0)
             .count();
@@ -502,8 +525,8 @@ mod tests {
         let mut cpus = 0;
         let mut i = madt + 44;
         while i + 1 < madt + madt_len {
-            let kind = files.tables[i];
-            let len = files.tables[i + 1] as usize;
+            let kind = tables[i];
+            let len = tables[i + 1] as usize;
             if kind == 0 {
                 cpus += 1;
             }
@@ -524,8 +547,11 @@ mod tests {
                 .try_into()
                 .unwrap(),
         ) as usize;
-        assert_eq!(sum(&with_prt.tables[dsdt_prt..dsdt_prt + prt_len]), 0);
-        let prt_aml = &with_prt.tables[dsdt_prt + 36..dsdt_prt + prt_len];
+        let mut prt_tables = with_prt.tables.clone();
+        assert_eq!(prt_tables[dsdt_prt + 9], 0);
+        checksum_table(&mut prt_tables, dsdt_prt);
+        assert_eq!(sum(&prt_tables[dsdt_prt..dsdt_prt + prt_len]), 0);
+        let prt_aml = &prt_tables[dsdt_prt + 36..dsdt_prt + prt_len];
         let at = prt_aml.windows(4).position(|w| w == b"_PRT").unwrap();
         assert_eq!(
             &prt_aml[at + 4..at + 4 + 15],

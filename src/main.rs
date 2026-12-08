@@ -2,7 +2,7 @@
 //! `cargo test --lib` still builds on other hosts.
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
-compile_error!("vmm-intel builds only for x86_64-apple-darwin");
+compile_error!("Cube builds only for x86_64-apple-darwin");
 
 mod hypervisor;
 mod machine;
@@ -23,7 +23,7 @@ enum VmExit {
 
 fn main() {
     let raw: Vec<String> = std::env::args().collect();
-    if raw.get(1).is_some_and(|arg| arg == "--internal-9p-worker") {
+    if raw.get(1).is_some_and(|arg| matches!(arg.as_str(), "--internal-9p-worker" | "--internal-virtiofs-worker")) {
         if let Err(error) = vmm::shared_fs::worker(&raw) {
             eprintln!("[9P helper] {error}");
             process::exit(1);
@@ -82,6 +82,7 @@ fn run_vm(run: Run) -> VmExit {
             run.cpus,
             run.ram_mb,
             run.disks,
+            run.blk_queues,
             run.net,
             run.forwards,
             run.share,
@@ -94,6 +95,7 @@ fn run_vm(run: Run) -> VmExit {
             run.cpus,
             run.ram_mb,
             run.disks,
+            run.blk_queues,
             run.net,
             run.forwards,
             run.efi_vars,
@@ -101,12 +103,13 @@ fn run_vm(run: Run) -> VmExit {
             run.vnc,
             run.display,
             run.gui,
+            run.balloon_target, run.balloon_control, run.vsock, run.gpu, run.virtio_input, run.virtio_console,
         ),
     };
     let mut failed = false;
     for done in dones {
         if let Some(ns) = done.exec_ns {
-            eprintln!("[VMM] vCPU {} exec time: {ns} ns", done.index);
+            eprintln!("[Cube] vCPU {} exec time: {ns} ns", done.index);
         }
         if let Some(error) = done.error {
             eprintln!("{error}");
@@ -115,7 +118,7 @@ fn run_vm(run: Run) -> VmExit {
     }
     if failed {
         VmExit::Failed
-    } else if vmm::terminal::reboot_requested() {
+    } else if vmm::terminal::reboot_requested() && !run.no_reboot {
         VmExit::Reboot
     } else {
         VmExit::Stopped
@@ -143,7 +146,7 @@ fn reexec() -> ! {
 fn enforce_host_gate() {
     if translated_or_arm_host() {
         eprintln!(
-            "vmm-intel refuses to run under Rosetta or on Apple Silicon \
+            "Cube refuses to run under Rosetta or on Apple Silicon \
              (sysctl.proc_translated=1 or hw.optional.arm64=1)."
         );
         process::exit(1);
@@ -152,14 +155,14 @@ fn enforce_host_gate() {
         Some(major) if major >= 10 => {}
         Some(major) => {
             eprintln!(
-                "vmm-intel requires macOS marketing major >= 10 \
+                "Cube requires macOS marketing major >= 10 \
                  (this host reports {major}). Darwin 19 is macOS 10.15."
             );
             process::exit(1);
         }
         None => {
             eprintln!(
-                "vmm-intel could not read the macOS version \
+                "Cube could not read the macOS version \
                  (kern.osproductversion, kern.osrelease, or sw_vers)."
             );
             process::exit(1);

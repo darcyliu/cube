@@ -58,7 +58,7 @@ echo -e "${BOLD}${CYAN}  VMM Instance Cleanup Tool                           ${R
 echo -e "${BOLD}${CYAN}======================================================${RESET}"
 
 # Check for running VMM processes
-RUNNING_VMM=$(pgrep -f "target/(debug|release)/vmm" 2>/dev/null || true)
+RUNNING_VMM=$(pgrep -f "target/(debug|release)/cube" 2>/dev/null || true)
 if [[ -n "$RUNNING_VMM" ]]; then
     echo -e "${YELLOW}[Warning] Active VMM process detected (PID: ${RUNNING_VMM}).${RESET}"
     if [[ $AUTO_CONFIRM -eq 1 ]]; then
@@ -131,7 +131,7 @@ else
     fi
 
     # Perform deletion
-    echo -e "\n${GREEN}[VMM] Cleaning instance files...${RESET}"
+    echo -e "\n${GREEN}[Cube] Cleaning instance files...${RESET}"
     for item in "${ITEMS_TO_REMOVE[@]}"; do
         # Use sudo if permission denied (files might be owned by root from sudo truncate)
         rm -rf "$item" 2>/dev/null || sudo rm -rf "$item"
@@ -140,7 +140,7 @@ else
 fi
 
 # Clean up host /tmp pipes and logs
-echo -e "${GREEN}[VMM] Cleaning host temporary files...${RESET}"
+echo -e "${GREEN}[Cube] Cleaning host temporary files...${RESET}"
 rm -f /tmp/vmm-uart-in \
       /tmp/vmm-unattended-console.log \
       /tmp/vmm-console.log \

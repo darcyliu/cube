@@ -111,17 +111,17 @@ def translated_or_arm_host():
 def gate_error(translated, major):
     if translated:
         return (
-            "vmm-intel refuses to run under Rosetta or on Apple Silicon "
+            "Cube refuses to run under Rosetta or on Apple Silicon "
             "(sysctl.proc_translated=1 or hw.optional.arm64=1)."
         )
     if major is None:
         return (
-            "vmm-intel could not read the macOS version "
+            "Cube could not read the macOS version "
             "(kern.osproductversion, kern.osrelease, or sw_vers)."
         )
     if major < 10:
         return (
-            "vmm-intel requires macOS marketing major >= 10 "
+            "Cube requires macOS marketing major >= 10 "
             "(this host reports %s). Darwin 19 is macOS 10.15." % major
         )
     return None
@@ -141,7 +141,7 @@ def preflight(suite):
 
 
 def commands(suite):
-    binary = str(REPO / "target" / "debug" / "vmm")
+    binary = str(REPO / "target" / "debug" / "cube")
     cargo = ["cargo", "+1.89.0"]
     steps = [
         ("lib-tests", cargo + ["test", "--lib", "--locked", "--offline"], 900),
@@ -160,6 +160,7 @@ def commands(suite):
             60,
         ),
         ("payload", [sys.executable, "-B", str(REPO / "scripts" / "check_payload.py")], 60),
+        ("smp", [sys.executable, "-B", str(REPO / "scripts" / "check_smp.py")], 60),
         ("ovmf", [sys.executable, "-B", str(REPO / "scripts" / "check_uefi.py")], 180),
     ]
     if suite == "full":

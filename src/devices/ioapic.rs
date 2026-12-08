@@ -1,9 +1,9 @@
-//! One I/O APIC at `0xFEC00000`. 25 redirection entries, GSI base 0.
+//! One I/O APIC at `0xFEC00000`. 39 redirection entries, GSI base 0.
 //! `set_level` stores one level per pin, so a line cannot be shared.
 
 pub const IOAPIC_MMIO: u64 = 0xFEC0_0000;
 pub const IOAPIC_MMIO_LEN: u64 = 0x1000;
-const PINS: usize = 25;
+const PINS: usize = 39;
 const VERSION: u32 = 0x11 | ((PINS as u32 - 1) << 16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,7 +18,10 @@ pub struct IoApic {
     id: u32,
     index: u8,
     redir: [u64; PINS],
-    pin_high: [bool; PINS],
+    /// Electrical level once a device has driven the pin. `None` is undriven
+    /// and is not asserted: active-low SCI and PCI INTx idle high, so a
+    /// stored `false` would look like a stuck level.
+    pin_high: [Option<bool>; PINS],
 }
 
 impl IoApic {
@@ -28,7 +31,7 @@ impl IoApic {
             index: 0,
             // Masked, edge, active high.
             redir: [1 << 16; PINS],
-            pin_high: [false; PINS],
+            pin_high: [None; PINS],
         }
     }
 
@@ -57,11 +60,11 @@ impl IoApic {
             return Vec::new();
         };
         let prev = self.pin_high[pin];
-        self.pin_high[pin] = high;
+        self.pin_high[pin] = Some(high);
         if self.level(pin) {
             self.service_level(pin).into_iter().collect()
         } else {
-            let was = asserted(prev, self.active_low(pin));
+            let was = prev.is_some_and(|level| asserted(level, self.active_low(pin)));
             let now = asserted(high, self.active_low(pin));
             if !was && now {
                 self.edge_msg(pin).into_iter().collect()
@@ -132,7 +135,10 @@ impl IoApic {
         if !self.level(pin) || self.masked(pin) || self.redir[pin] & (1 << 14) != 0 {
             return None;
         }
-        if !asserted(self.pin_high[pin], self.active_low(pin)) {
+        let Some(high) = self.pin_high[pin] else {
+            return None;
+        };
+        if !asserted(high, self.active_low(pin)) {
             return None;
         }
         if self.delivery(pin) != 0 {
@@ -211,6 +217,23 @@ mod tests {
         assert!(io.eoi(0x30).is_empty());
         io.write32(0x00, 0x01);
         assert_eq!(io.read32(0x10), VERSION);
+    }
+
+    /// MADT IRQ 9 is level, active-low (`flags` 0x000F). Nothing drives SCI
+    /// until PM1 raises it, so programming the pin must not deliver.
+    #[test]
+    fn undriven_active_low_level_stays_quiet_until_the_line_falls() {
+        let mut io = IoApic::new();
+        io.write32(0x00, 0x10 + 9 * 2);
+        assert!(io.write32(0x10, 0xA029).is_empty());
+        assert!(io.eoi(0x29).is_empty());
+        let msgs = io.set_level(9, false);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].vector, 0x29);
+        assert!(msgs[0].level_triggered);
+        assert_eq!(io.eoi(0x29).len(), 1);
+        assert!(io.set_level(9, true).is_empty());
+        assert!(io.eoi(0x29).is_empty());
     }
 
     #[test]

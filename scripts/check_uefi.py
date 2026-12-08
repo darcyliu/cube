@@ -4,19 +4,20 @@
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "debug", "vmm")
+BIN = os.path.join(ROOT, "target", "debug", "cube")
 CODE = os.path.join(ROOT, "firmware", "OVMF_CODE.fd")
 VARS = os.path.join(ROOT, "firmware", "OVMF_VARS.fd")
 ENTITLEMENTS = os.path.join(ROOT, "entitlements.plist")
 LOG = os.path.join(ROOT, "target", "check_uefi.log")
 SERIAL = os.path.join(ROOT, "target", "check_uefi-serial.log")
-VARS_STORE = os.path.join(ROOT, "target", "check_uefi.vars.fd")
 MARKERS = (b"UEFI Interactive Shell", b"EDK II", b"BdsDxe")
-TIMEOUT_S = 60
+# First boot initializes a new durable variable store before BDS starts.
+TIMEOUT_S = 150
 
 
 def _read(pipe, sink):
@@ -40,7 +41,7 @@ def _seen(stdout):
     return any(marker in blob for marker in MARKERS)
 
 
-def main():
+def run(vars_store):
     if not os.path.isfile(BIN):
         print("missing %s (cargo build first)" % BIN, file=sys.stderr)
         return 1
@@ -74,7 +75,7 @@ def main():
             "--uefi",
             "firmware/OVMF_CODE.fd",
             "--efi-vars",
-            VARS_STORE,
+            vars_store,
             "--serial-log",
             SERIAL,
         ],
@@ -158,6 +159,11 @@ def main():
         print("log: %s" % LOG, file=sys.stderr)
         return 1
     return 0
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="vmm-ovmf-") as directory:
+        return run(os.path.join(directory, "vars.fd"))
 
 
 if __name__ == "__main__":

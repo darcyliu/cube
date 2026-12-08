@@ -86,7 +86,7 @@ if [[ -z "$SSH_PUB_KEY" ]]; then
     fi
 fi
 
-echo -e "${BOLD}${CYAN}[VMM] Generating Seed ISO '${OUTPUT_ISO}' (Volume: CIDATA)...${RESET}"
+echo -e "${BOLD}${CYAN}[Cube] Generating Seed ISO '${OUTPUT_ISO}' (Volume: CIDATA)...${RESET}"
 
 rm -rf "$SEED_DIR" "$OUTPUT_ISO"
 mkdir -p "$SEED_DIR"
@@ -123,7 +123,7 @@ else
     BASE_SPEC='DISTRIBUTIONS="kernel.txz base.txz"'
 fi
 cat << EOF > "$SEED_DIR/installerconfig"
-PARTITIONS="vtbd0"
+PARTITIONS="vtbd1"
 ${BASE_SPEC}
 export nonInteractive="YES"
 
@@ -148,6 +148,17 @@ echo "nameserver 1.1.1.1" > /etc/resolv.conf
 echo "nameserver 8.8.8.8" >> /etc/resolv.conf
 EOF
 
+# The installer is vtbd0. After removing it the installed disk becomes vtbd0.
+# Resolve every installed GPT partition by UUID while its provider is present.
+cat << 'EOF' >> "$SEED_DIR/installerconfig"
+gpart list vtbd1 | awk '/Name: vtbd1p[0-9]+$/ {part=$NF} /rawuuid:/ && part {print part, $NF; part=""}' |
+while read -r part uuid; do
+    sed -i '' "s|/dev/${part}[[:space:]]|/dev/gptid/${uuid} |g" /etc/fstab
+done
+if grep -q '/dev/vtbd1p' /etc/fstab; then exit 1; fi
+echo 'boot_serial="YES"' >> /boot/loader.conf
+EOF
+
 if [[ -n "$SSH_PUB_KEY" ]]; then
 cat << EOF >> "$SEED_DIR/installerconfig"
 mkdir -p /root/.ssh
@@ -159,7 +170,7 @@ fi
 if [[ "$FILESYSTEM" == "zfs" ]]; then
     # These exported settings are consumed by bsdinstall's zfsboot subprocess.
     sed -i '' '/^PARTITIONS=/c\
-export ZFSBOOT_DISKS="vtbd0"\
+export ZFSBOOT_DISKS="vtbd1"\
 export ZFSBOOT_VDEV_TYPE="stripe"\
 export ZFSBOOT_POOL_NAME="zroot"\
 export ZFSBOOT_PARTITION_SCHEME="GPT"\
@@ -182,7 +193,7 @@ hdiutil makehybrid -o "$OUTPUT_ISO" -iso -joliet -default-volume-name CIDATA "$S
 
 rm -rf "$SEED_DIR"
 
-echo -e "${GREEN}[VMM] Seed ISO created successfully: ${OUTPUT_ISO}${RESET}"
+echo -e "${GREEN}[Cube] Seed ISO created successfully: ${OUTPUT_ISO}${RESET}"
 echo -e "  Volume Label : CIDATA"
 echo -e "  Hostname     : ${HOSTNAME}"
 echo -e "  Root Password: ${PASSWORD}"

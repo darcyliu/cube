@@ -18,7 +18,10 @@ pub const MIN_FRAME: u32 = 14;
 pub const MIN_NEGOTIATED_FRAME: u32 = 1514;
 pub const MAX_DISCARD_FRAME: u32 = 65536;
 pub const MAX_CLIENTS: usize = 16;
-pub const CLIENT_OUTQ: usize = 64;
+// A burst can arrive from vmnet faster than the x86 VMM drains its Unix
+// socket. Keep a bounded ~2 MiB per-client queue so short scheduler stalls do
+// not immediately drop TCP frames; sustained slow readers remain bounded.
+pub const CLIENT_OUTQ: usize = 1024;
 pub const CLIENT_HELLO_LEN: usize = 24;
 pub const SERVER_HELLO_LEN: usize = 20;
 
@@ -427,7 +430,8 @@ impl ClientIngress {
     }
 }
 
-/// Per-client send queue. `EAGAIN` keeps the partial record; the 65th frame is dropped whole.
+/// Per-client send queue. `EAGAIN` keeps the partial record; frames past the
+/// bounded queue capacity are dropped whole.
 #[derive(Debug)]
 pub struct OutQueue {
     outq: VecDeque<Vec<u8>>,
@@ -924,10 +928,9 @@ mod tests {
         let mut ingress = ClientIngress::new(mac(0x56), MAX_FRAME as usize);
         let mut buf = [0u8; 64];
         let n = server.read(&mut buf).unwrap();
-        assert_eq!(
-            ingress.push(&buf[..n]),
-            vec![ClientRecord::Forward(frame_from(mac(0x56)))]
-        );
+        assert_eq!(ingress.push(&buf[..n]), vec![ClientRecord::Forward(
+            frame_from(mac(0x56))
+        )]);
 
         let path_c = path.clone();
         let second = thread::spawn(move || {
@@ -1012,24 +1015,21 @@ mod tests {
         let mut ingress = ClientIngress::new(mac(0x56), 1514);
         let mut big = vec![0xab; 2048];
         big[6..12].copy_from_slice(&[9, 9, 9, 9, 9, 9]);
-        assert_eq!(
-            ingress.push(&encode_record(&big)),
-            vec![ClientRecord::Discard]
-        );
+        assert_eq!(ingress.push(&encode_record(&big)), vec![
+            ClientRecord::Discard
+        ]);
         assert_eq!(ingress.frame_oversize(), 1);
         assert_eq!(ingress.tx_spoof, 0);
         let huge = vec![0u8; 65536];
-        assert_eq!(
-            ingress.push(&encode_record(&huge)),
-            vec![ClientRecord::Discard]
-        );
+        assert_eq!(ingress.push(&encode_record(&huge)), vec![
+            ClientRecord::Discard
+        ]);
         assert_eq!(ingress.frame_oversize(), 2);
         assert_eq!(ingress.tx_spoof, 0);
         let good = frame_from(mac(0x56));
-        assert_eq!(
-            ingress.push(&encode_record(&good)),
-            vec![ClientRecord::Forward(good)]
-        );
+        assert_eq!(ingress.push(&encode_record(&good)), vec![
+            ClientRecord::Forward(good)
+        ]);
 
         let mut closed = ClientIngress::new(mac(0x56), 1514);
         let mut too_big = (65537u32).to_le_bytes().to_vec();
@@ -1047,22 +1047,19 @@ mod tests {
     #[test]
     fn record_lengths_below_14_are_not_written() {
         let mut ingress = ClientIngress::new(mac(0x56), MAX_FRAME as usize);
-        assert_eq!(
-            ingress.push(&encode_record(&[0x11])),
-            vec![ClientRecord::Discard]
-        );
-        assert_eq!(
-            ingress.push(&encode_record(&[0u8; 13])),
-            vec![ClientRecord::Discard]
-        );
+        assert_eq!(ingress.push(&encode_record(&[0x11])), vec![
+            ClientRecord::Discard
+        ]);
+        assert_eq!(ingress.push(&encode_record(&[0u8; 13])), vec![
+            ClientRecord::Discard
+        ]);
         assert_eq!(ingress.frame_runt(), 2);
         assert_eq!(ingress.frame_oversize(), 0);
         assert_eq!(ingress.tx_spoof, 0);
         let good = frame_from(mac(0x56));
-        assert_eq!(
-            ingress.push(&encode_record(&good)),
-            vec![ClientRecord::Forward(good)]
-        );
+        assert_eq!(ingress.push(&encode_record(&good)), vec![
+            ClientRecord::Forward(good)
+        ]);
         let mut zero = ClientIngress::new(mac(0x56), MAX_FRAME as usize);
         assert_eq!(zero.push(&0u32.to_le_bytes()), vec![ClientRecord::Close]);
     }
@@ -1126,11 +1123,9 @@ mod tests {
     fn rewrite_replaces_bridge_gateway_and_clears_udp_checksum() {
         let mut buf = build_dhcp(&[192, 168, 18, 1], &[]);
         let before_len = buf.len();
-        assert!(rewrite_dhcp_dns(
-            &mut buf,
-            DhcpDnsScope::GatewayOnly,
-            &[Ipv4Addr::new(1, 1, 1, 1)]
-        ));
+        assert!(rewrite_dhcp_dns(&mut buf, DhcpDnsScope::GatewayOnly, &[
+            Ipv4Addr::new(1, 1, 1, 1)
+        ]));
         assert_eq!(option6(&buf), &[1, 1, 1, 1]);
         assert_eq!(&buf[40..42], &[0, 0]);
         assert_eq!(&buf[58..62], &[192, 168, 18, 20]);
@@ -1174,11 +1169,9 @@ mod tests {
         for scope in [DhcpDnsScope::GatewayOnly, DhcpDnsScope::SharedBridge] {
             let mut buf = build_dhcp(&[9, 9, 9, 9], &trailer);
             let original = buf.clone();
-            assert!(!rewrite_dhcp_dns(
-                &mut buf,
-                scope,
-                &[Ipv4Addr::new(1, 1, 1, 1)]
-            ));
+            assert!(!rewrite_dhcp_dns(&mut buf, scope, &[Ipv4Addr::new(
+                1, 1, 1, 1
+            )]));
             assert_eq!(buf, original);
         }
     }
@@ -1186,11 +1179,10 @@ mod tests {
     #[test]
     fn rewrite_fills_two_slots_with_fallback_pair() {
         let mut buf = build_dhcp(&[192, 168, 1, 1, 192, 168, 2, 1], &[]);
-        assert!(rewrite_dhcp_dns(
-            &mut buf,
-            DhcpDnsScope::GatewayOnly,
-            &[Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
-        ));
+        assert!(rewrite_dhcp_dns(&mut buf, DhcpDnsScope::GatewayOnly, &[
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(8, 8, 8, 8)
+        ]));
         assert_eq!(option6(&buf), &[1, 1, 1, 1, 8, 8, 8, 8]);
         assert_eq!(&buf[40..42], &[0, 0]);
     }
@@ -1201,11 +1193,9 @@ mod tests {
         arp[12] = 0x08;
         arp[13] = 0x06;
         let original = arp.clone();
-        assert!(!rewrite_dhcp_dns(
-            &mut arp,
-            DhcpDnsScope::SharedBridge,
-            &[Ipv4Addr::new(1, 1, 1, 1)]
-        ));
+        assert!(!rewrite_dhcp_dns(&mut arp, DhcpDnsScope::SharedBridge, &[
+            Ipv4Addr::new(1, 1, 1, 1)
+        ]));
         assert_eq!(arp, original);
 
         let mut udp = build_dhcp(&[192, 168, 18, 1], &[]);
@@ -1214,11 +1204,9 @@ mod tests {
         udp[36] = 0;
         udp[37] = 53;
         let original = udp.clone();
-        assert!(!rewrite_dhcp_dns(
-            &mut udp,
-            DhcpDnsScope::GatewayOnly,
-            &[Ipv4Addr::new(1, 1, 1, 1)]
-        ));
+        assert!(!rewrite_dhcp_dns(&mut udp, DhcpDnsScope::GatewayOnly, &[
+            Ipv4Addr::new(1, 1, 1, 1)
+        ]));
         assert_eq!(udp, original);
     }
 
@@ -1242,10 +1230,10 @@ resolver #1
   nameserver[0] : 9.9.9.9
   flags : Scoped, Request A records
 ";
-        assert_eq!(
-            select_dns_resolvers(text),
-            vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
-        );
+        assert_eq!(select_dns_resolvers(text), vec![
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(8, 8, 8, 8)
+        ]);
     }
 
     #[test]
@@ -1259,10 +1247,10 @@ resolver #2
   nameserver[0] : 1.0.0.1
   if_index : 14 (en0)
 ";
-        assert_eq!(
-            select_dns_resolvers(text),
-            vec![Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(1, 0, 0, 1)]
-        );
+        assert_eq!(select_dns_resolvers(text), vec![
+            Ipv4Addr::new(9, 9, 9, 9),
+            Ipv4Addr::new(1, 0, 0, 1)
+        ]);
     }
 
     #[test]
@@ -1276,10 +1264,10 @@ resolver #1
   nameserver[2] : 192.168.50.1
   if_index : 14 (en0)
 ";
-        assert_eq!(
-            select_dns_resolvers(text),
-            vec![Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(1, 1, 1, 1)]
-        );
+        assert_eq!(select_dns_resolvers(text), vec![
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(1, 1, 1, 1)
+        ]);
     }
 
     #[test]
@@ -1310,14 +1298,14 @@ resolver #1
 
     #[test]
     fn scutil_empty_falls_back() {
-        assert_eq!(
-            select_dns_resolvers(""),
-            vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
-        );
+        assert_eq!(select_dns_resolvers(""), vec![
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(8, 8, 8, 8)
+        ]);
     }
 
     #[test]
-    fn outq_keeps_partial_record_and_drops_65th() {
+    fn outq_keeps_partial_record_and_drops_when_full() {
         let mut queue = OutQueue::new();
         let frame = frame_from(mac(0x56));
         for i in 0..CLIENT_OUTQ {

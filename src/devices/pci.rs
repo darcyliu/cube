@@ -11,7 +11,8 @@ use super::usb::xhci::{MMIO_XHCI_SIZE, XhciController};
 use super::virtio::block::VirtioBlock;
 use super::virtio::net::{NetIrqHook, TxSubmit, VirtioNet};
 use super::virtio::transport::{
-    NET_BAR, PCI_HOLE_END, PCI_HOLE_START, VIRTIO_BAR_SIZE, VirtioPciDev, VirtioPciTransport,
+    NET_BAR, PCI_HOLE_END, PCI_HOLE_START, PCI_MMIO_LOW, VIRTIO_BAR_SIZE, VirtioPciDev,
+    VirtioPciTransport,
 };
 
 pub use super::virtio::transport::PciIrq;
@@ -26,6 +27,8 @@ pub const PMBA_DEFAULT: u32 = 0xB000;
 pub const XHCI_DEV: u8 = 10;
 /// Next pin after extra-disk GSI 23. Not shared with 16–23.
 pub const XHCI_GSI: u32 = 24;
+const RNG_DEV: u8 = 18;
+pub const MAX_SHARES: usize = 8;
 /// Default BAR0, clear of virtio-blk (`0xC0000000` + n * 16 KiB) and net (`0xC0100000`).
 pub const XHCI_BAR_DEFAULT: u32 = 0xC020_0000;
 
@@ -88,7 +91,7 @@ pub struct PciHost {
     clock: Instant,
     blks: Vec<VirtioPciTransport>,
     net: Option<VirtioPciTransport>,
-    p9: Option<VirtioPciTransport>,
+    devices: Vec<VirtioPciTransport>,
     xhci: Option<XhciFn>,
     xhci_link: Option<XhciLink>,
     pending_irqs: Vec<PciIrq>,
@@ -121,7 +124,7 @@ impl PciHost {
             clock: Instant::now(),
             blks: Vec::new(),
             net: None,
-            p9: None,
+            devices: Vec::new(),
             xhci: None,
             xhci_link: None,
             pending_irqs: Vec::new(),
@@ -133,7 +136,7 @@ impl PciHost {
     /// so `00:03.0` stays free for net. Extra-disk GSIs start at 19: 17 is
     /// net and 18 is 9p. At most six disks (GSI 23).
     pub fn add_block(&mut self, block: VirtioBlock) -> Result<(), String> {
-        if self.p9.is_some() {
+        if !self.devices.is_empty() {
             return Err("virtio-blk must be added before the shared folder".into());
         }
         let index = self.blks.len();
@@ -155,17 +158,75 @@ impl PciHost {
     }
 
     /// One 9p function after the disks. GSI 18. `00:03.0` stays free for net.
-    pub fn add_p9(&mut self, p9: impl VirtioPciDev + 'static) -> Result<(), String> {
-        if self.p9.is_some() {
-            return Err("only one shared folder is supported".into());
+    pub fn add_share(&mut self, share: Box<dyn VirtioPciDev>) -> Result<(), String> {
+        let index = self
+            .devices
+            .iter()
+            .filter(|device| device.dev() < RNG_DEV)
+            .count();
+        if index >= MAX_SHARES {
+            return Err("too many shared folders".into());
         }
         let disks = self.blks.len();
-        let (dev, gsi) = virtio_9p_bdf(disks)?;
-        let bar = (PCI_HOLE_START as u32)
-            .wrapping_add((disks as u32).wrapping_mul(VIRTIO_BAR_SIZE as u32));
-        self.p9 = Some(VirtioPciTransport::new_p9(dev, gsi, bar, Box::new(p9)));
-        eprintln!("[VMM] 9P PCI 00:{dev:02x}.0 GSI {gsi}");
+        let (dev, gsi) = if index == 0 {
+            virtio_9p_bdf(disks)?
+        } else {
+            // Additional functions start after xHCI with dedicated INTx pins.
+            (XHCI_DEV + index as u8, XHCI_GSI + index as u32)
+        };
+        let bar = PCI_HOLE_START as u32 + (disks + index) as u32 * VIRTIO_BAR_SIZE as u32;
+        self.devices
+            .push(VirtioPciTransport::from_device(dev, gsi, bar, share));
+        eprintln!("[Cube] shared filesystem PCI 00:{dev:02x}.0 GSI {gsi}");
         Ok(())
+    }
+
+    pub fn add_rng(&mut self, rng: crate::devices::virtio::rng::VirtioRng) -> Result<(), String> {
+        if self.devices.iter().any(|device| device.dev() == RNG_DEV) {
+            return Err("virtio-rng is already attached".into());
+        }
+        self.devices.push(VirtioPciTransport::from_device(
+            RNG_DEV,
+            32,
+            0xC030_0000,
+            Box::new(rng),
+        ));
+        Ok(())
+    }
+
+    pub fn add_input(&mut self, keyboard: super::virtio::input::VirtioInput, tablet: super::virtio::input::VirtioInput) {
+        self.devices.push(VirtioPciTransport::from_device(22, 36, 0xC031_0000, Box::new(keyboard)));
+        self.devices.push(VirtioPciTransport::from_device(23, 37, 0xC031_4000, Box::new(tablet)));
+    }
+    pub fn host_input(&mut self, event: super::virtio::input::HostEvent) -> Vec<PciIrq> {
+        let slot = match event { super::virtio::input::HostEvent::Key(..) => 22, _ => 23 };
+        self.devices.iter_mut().find(|dev| dev.dev() == slot).map_or_else(Vec::new, |dev|dev.host_input(event))
+    }
+
+    pub fn add_console(&mut self, device: super::virtio::console::VirtioConsole) {
+        self.devices.push(VirtioPciTransport::from_device(24, 38, 0xC031_8000, Box::new(device)));
+    }
+    pub fn console_input(&mut self, data: &[u8], size: Option<(u16,u16)>) -> (bool,Vec<PciIrq>) {
+        self.devices.iter_mut().find(|dev| dev.dev() == 24).map_or_else(|| (false,Vec::new()),|dev|dev.console_input(data,size))
+    }
+    pub fn add_gpu(&mut self, device: crate::devices::virtio::gpu::VirtioGpu) {
+        self.devices.push(VirtioPciTransport::from_device(21, 35, 0xC030_C000, Box::new(device)));
+    }
+
+    pub fn add_vsock(&mut self, device: crate::devices::virtio::vsock::VirtioVsock) {
+        self.devices.push(VirtioPciTransport::from_device(20, 34, 0xC030_8000, Box::new(device)));
+    }
+    pub fn latch_vsock_irq(&mut self) -> Vec<PciIrq> {
+        self.devices.iter_mut().find(|dev| dev.dev() == 20).map_or_else(Vec::new, |dev| dev.latch_irq())
+    }
+    pub fn balloon_config_change(&mut self) -> Vec<PciIrq> {
+        self.devices.iter_mut().find(|dev| dev.dev() == RNG_DEV + 1)
+            .map_or_else(Vec::new, |dev| dev.signal_config_change())
+    }
+
+    pub fn add_balloon(&mut self, balloon: crate::devices::virtio::balloon::VirtioBalloon) {
+        self.devices.push(VirtioPciTransport::from_device(
+            RNG_DEV + 1, 33, 0xC030_4000, Box::new(balloon)));
     }
 
     /// One xHCI at [`XHCI_DEV`], INTx [`XHCI_GSI`]. The controller is shared
@@ -193,17 +254,20 @@ impl PciHost {
         self.xhci_link.take()
     }
 
-    pub fn set_net_hook(&self, hook: NetIrqHook) {
-        if let Some(net) = &self.net {
-            net.set_irq_hook(hook);
-        }
+    pub fn set_net_hook(&mut self, hook: NetIrqHook) {
+        if let Some(net) = &mut self.net { net.set_irq_hook(hook.clone()); }
+        for block in &mut self.blks { block.set_irq_hook(hook.clone()); }
     }
 
     pub fn latch_net_irq(&mut self) -> Vec<PciIrq> {
-        match &mut self.net {
-            Some(net) => net.latch_irq(),
-            None => Vec::new(),
-        }
+        let mut irqs = Vec::new();
+        for block in &mut self.blks { irqs.extend(block.latch_irq()); }
+        if let Some(net) = &mut self.net { irqs.extend(net.latch_irq()); }
+        irqs
+    }
+
+    pub fn take_block_workers(&mut self) -> Vec<JoinHandle<()>> {
+        self.blks.iter_mut().filter_map(|block| block.take_worker()).collect()
     }
 
     pub fn take_net_worker(&mut self) -> Option<JoinHandle<()>> {
@@ -223,7 +287,7 @@ impl PciHost {
         if let Some(net) = &self.net {
             entries.push(net.prt());
         }
-        if let Some(p9) = &self.p9 {
+        for p9 in &self.devices {
             entries.push(p9.prt());
         }
         if let Some(xhci) = &self.xhci {
@@ -237,7 +301,7 @@ impl PciHost {
         if let Some(net) = &self.net {
             gsis.push(net.gsi());
         }
-        if let Some(p9) = &self.p9 {
+        for p9 in &self.devices {
             gsis.push(p9.gsi());
         }
         gsis
@@ -280,7 +344,7 @@ impl PciHost {
         let (value, irqs) = match hit {
             BarHit::Blk(index) => self.blks[index].bar_read(offset, size),
             BarHit::Net => self.net.as_mut().unwrap().bar_read(offset, size),
-            BarHit::P9 => self.p9.as_mut().unwrap().bar_read(offset, size),
+            BarHit::Device(index) => self.devices[index].bar_read(offset, size),
         };
         self.pending_irqs.extend(irqs);
         Some(value)
@@ -293,7 +357,7 @@ impl PciHost {
         let (irqs, tx) = match hit {
             BarHit::Blk(index) => self.blks[index].bar_write(offset, data, size),
             BarHit::Net => self.net.as_mut().unwrap().bar_write(offset, data, size),
-            BarHit::P9 => self.p9.as_mut().unwrap().bar_write(offset, data, size),
+            BarHit::Device(index) => self.devices[index].bar_write(offset, data, size),
         };
         self.pending_irqs.extend(irqs);
         self.pending_tx = tx;
@@ -315,10 +379,10 @@ impl PciHost {
         {
             return Some((BarHit::Net, offset));
         }
-        if let Some(p9) = &self.p9
-            && let Some(offset) = bar_window(p9.mapped_base(), gpa, len, VIRTIO_BAR_SIZE)
-        {
-            return Some((BarHit::P9, offset));
+        for (index, p9) in self.devices.iter().enumerate() {
+            if let Some(offset) = bar_window(p9.mapped_base(), gpa, len, VIRTIO_BAR_SIZE) {
+                return Some((BarHit::Device(index), offset));
+            }
         }
         None
     }
@@ -395,16 +459,17 @@ impl PciHost {
     fn config_read(&self, port: u16, size: usize) -> u64 {
         let off = ((self.address & 0xfc) as usize) + (port - 0xCFC) as usize;
         if let Some(hit) = self.addressed_dev() {
-            return match hit {
+            let value = match hit {
                 Hit::Blk(index) => self.blks[index].cfg_read(off, size),
                 Hit::Net => self.net.as_ref().unwrap().cfg_read(off, size),
-                Hit::P9 => self.p9.as_ref().unwrap().cfg_read(off, size),
+                Hit::Device(index) => self.devices[index].cfg_read(off, size),
                 Hit::Xhci => {
                     let xhci = self.xhci.as_ref().unwrap();
                     let requested = xhci.irq_status.load(Ordering::Acquire);
                     xhci.cfg_read(off, size, requested)
                 }
             };
+            return value;
         }
         let Some(slot) = self.slot() else {
             return ones(size);
@@ -430,8 +495,8 @@ impl PciHost {
                     let irqs = self.net.as_mut().unwrap().cfg_write(off, data, size);
                     self.pending_irqs.extend(irqs);
                 }
-                Hit::P9 => {
-                    let irqs = self.p9.as_mut().unwrap().cfg_write(off, data, size);
+                Hit::Device(index) => {
+                    let irqs = self.devices[index].cfg_write(off, data, size);
                     self.pending_irqs.extend(irqs);
                 }
                 Hit::Xhci => {
@@ -470,8 +535,8 @@ impl PciHost {
         if self.net.as_ref().is_some_and(|net| net.dev() == dev) {
             return Some(Hit::Net);
         }
-        if self.p9.as_ref().is_some_and(|p9| p9.dev() == dev) {
-            return Some(Hit::P9);
+        if let Some(index) = self.devices.iter().position(|p9| p9.dev() == dev) {
+            return Some(Hit::Device(index));
         }
         self.blks
             .iter()
@@ -613,7 +678,7 @@ fn write_bytes(raw: &mut [u8], off: usize, data: u64, size: usize) {
 enum Hit {
     Blk(usize),
     Net,
-    P9,
+    Device(usize),
     Xhci,
 }
 
@@ -621,7 +686,7 @@ enum Hit {
 enum BarHit {
     Blk(usize),
     Net,
-    P9,
+    Device(usize),
 }
 
 fn bar_window(base: Option<u64>, gpa: u64, len: u64, window: u64) -> Option<u64> {
@@ -673,7 +738,7 @@ impl XhciFn {
         }
         let base = u64::from(self.bar_raw & XHCI_BAR_MASK);
         let end = base.checked_add(MMIO_XHCI_SIZE)?;
-        if base < PCI_HOLE_START || end > PCI_HOLE_END {
+        if base < PCI_MMIO_LOW || end > PCI_HOLE_END {
             return None;
         }
         Some(base)
@@ -978,7 +1043,7 @@ mod tests {
         assert_eq!(cfg_in(&mut pci, 0x0000, 4), 0x1237_8086);
         assert_eq!(cfg_in(&mut pci, 0x1000, 4), 0x1042_1af4);
         assert_eq!(cfg_in(&mut pci, 0x1008, 4), 0x0100_0001);
-        assert_eq!(cfg_in(&mut pci, 0x102c, 4), 0x0002_1af4);
+        assert_eq!(cfg_in(&mut pci, 0x102c, 4), 0x1100_1af4);
         assert_eq!((cfg_in(&mut pci, 0x103c, 4) >> 8) & 0xff, 1);
         assert_eq!((cfg_in(&mut pci, 0x1004, 4) >> 16) & 0x10, 0x10);
         // 00:03.0 stays empty. This host has no net function.
@@ -1004,8 +1069,13 @@ mod tests {
 
         cfg(&mut pci, 0x1010, 0xffff_ffff, 4);
         assert_eq!(cfg_in(&mut pci, 0x1010, 4), 0xffff_c000);
-        cfg(&mut pci, 0x1010, 0xC000_0000, 4);
+        // OVMF places the first BAR at 2 GiB when RAM is 1 GiB.
+        cfg(&mut pci, 0x1010, 0x8000_0000, 4);
         cfg(&mut pci, 0x1004, 0x6, 2);
+        assert!(pci.mmio_read(0x8000_0004, 4).is_some());
+        cfg(&mut pci, 0x1010, 0x4000_0000, 4);
+        assert!(pci.mmio_read(0x4000_0004, 4).is_none());
+        cfg(&mut pci, 0x1010, 0xC000_0000, 4);
 
         let low = pci.mmio_read(0xC000_0004, 4).unwrap() as u32;
         let offered = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6) | (1 << 9) | (1 << 28);
@@ -1081,7 +1151,9 @@ mod tests {
 
         use crate::devices::virtio::block::VirtioBlock;
         use crate::devices::virtio::net::{CaptureBackend, VirtioNet};
-        use crate::devices::virtio::{VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS, VIRTIO_NET_HDR_SIZE};
+        use crate::devices::virtio::{
+            VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS, VIRTIO_NET_HDR_SIZE, VIRTIO_RING_F_INDIRECT_DESC,
+        };
         use crate::memory::GuestMemory;
         use crate::test_support::{TestDir, name};
 
@@ -1103,7 +1175,7 @@ mod tests {
 
         assert_eq!(cfg_in(&mut pci, 0x1800, 4), 0x1041_1af4);
         assert_eq!(cfg_in(&mut pci, 0x1808, 4), 0x0200_0001);
-        assert_eq!(cfg_in(&mut pci, 0x182c, 4), 0x0001_1af4);
+        assert_eq!(cfg_in(&mut pci, 0x182c, 4), 0x1100_1af4);
         assert_eq!((cfg_in(&mut pci, 0x183c, 4) >> 8) & 0xff, 1);
         let mut ptr = cfg_in(&mut pci, 0x1834, 1) as u8;
         let mut types = Vec::new();
@@ -1136,7 +1208,7 @@ mod tests {
         assert_eq!(pci.mmio_read(bar + 0x18, 2).unwrap(), 128);
         assert_eq!(
             pci.mmio_read(bar + 0x04, 4).unwrap(),
-            VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS
+            VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_RING_F_INDIRECT_DESC
         );
         assert!(pci.mmio_write(bar, 1, 4));
         assert_eq!(pci.mmio_read(bar + 0x04, 4).unwrap(), 1);
@@ -1147,7 +1219,7 @@ mod tests {
         assert_eq!(devcfg & 0xffff_ffff_ffff, 0x5634_1200_5452);
         assert_eq!((devcfg >> 48) & 0xffff, 1);
 
-        let offered = (VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS) as u32;
+        let offered = (VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_RING_F_INDIRECT_DESC) as u32;
         assert!(pci.mmio_write(bar + 0x14, 0x3, 1));
         assert!(pci.mmio_write(bar + 0x08, 0, 4));
         assert!(pci.mmio_write(bar + 0x0c, u64::from(offered), 4));
@@ -1164,7 +1236,10 @@ mod tests {
         assert!(pci.mmio_write(bar + 0x2c, 0, 4));
         assert!(pci.mmio_write(bar + 0x30, 0x3000, 4));
         assert!(pci.mmio_write(bar + 0x34, 0, 4));
-        desc(&mem, 0, 0x4000, 64, 2, 0);
+        desc(&mem, 0, 0x3800, 16, 4, 0);
+        mem.write_u64(0x3800, 0x4000).unwrap();
+        mem.write_u32(0x3808, 64).unwrap();
+        mem.write_u16(0x380c, 2).unwrap();
         mem.write_u16(0x2002, 1).unwrap();
         mem.write_u16(0x2004, 0).unwrap();
         assert!(pci.mmio_write(bar + 0x1c, 1, 2));

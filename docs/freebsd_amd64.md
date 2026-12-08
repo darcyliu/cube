@@ -10,7 +10,7 @@ mkdir -p "$HOME/VMs/freebsd-amd64"
 truncate -s 16g "$HOME/VMs/freebsd-amd64/disk.img"
 
 make vmnet-service
-./target/debug/vmm \
+./target/debug/cube \
   --uefi firmware/OVMF_CODE.fd \
   --cdrom FreeBSD-14.4-RELEASE-amd64-disc1.iso \
   --disk "$HOME/VMs/freebsd-amd64/disk.img" \
@@ -32,7 +32,7 @@ unattended bsdinstall. Do not set `vfs.root.mountfrom`. There is no AHCI CD.
 After install, drop `--cdrom` and keep the disk, the vars file, and `--cpus 2`:
 
 ```sh
-./target/debug/vmm \
+./target/debug/cube \
   --uefi firmware/OVMF_CODE.fd \
   --disk "$HOME/VMs/freebsd-amd64/disk.img" \
   --cpus 2 \

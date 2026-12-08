@@ -111,7 +111,7 @@ pub fn start_failure(status: u32) -> String {
             "permission denied; run with sudo or an authorized networking signature"
         }
         VMNET_SHARING_SERVICE_BUSY => {
-            "sharing service is busy; stop the vmm vmnet service and Docker's vmnet helper"
+            "sharing service is busy; stop Cube's vmnet service and Docker's vmnet helper"
         }
         VMNET_NOT_AUTHORIZED => {
             "not authorized; run with sudo or an authorized networking signature"

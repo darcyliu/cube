@@ -1,7 +1,8 @@
 //! Enough of the 8042 for OVMF's keyboard self-test. Port `0x64` value `0xFE` reboots.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use super::pit::Pit;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::PioDevice;
@@ -23,11 +24,18 @@ struct State {
 pub struct I8042 {
     state: Mutex<State>,
     reboot: AtomicBool,
+    pit: Arc<Pit>,
+    port61: std::sync::atomic::AtomicU8,
 }
 
 impl I8042 {
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::with_pit(Arc::new(Pit::new())) }
+
+    pub fn with_pit(pit: Arc<Pit>) -> Self {
+        pit.set_channel2_gate(false);
         Self {
+            pit,
+            port61: std::sync::atomic::AtomicU8::new(0),
             state: Mutex::new(State {
                 out: VecDeque::new(),
                 cmd: 0x45,
@@ -52,6 +60,7 @@ impl Default for I8042 {
 impl PioDevice for I8042 {
     fn pio_in(&self, offset: u16, _size: usize) -> u64 {
         match offset {
+            1 => u64::from(self.port61.load(Ordering::Relaxed) | (u8::from(self.pit.channel2_output()) << 5)),
             0 => {
                 let mut st = self.state.lock().unwrap();
                 u64::from(st.out.pop_front().unwrap_or(0))
@@ -68,6 +77,11 @@ impl PioDevice for I8042 {
 
     fn pio_out(&self, offset: u16, data: u64, _size: usize) {
         let byte = data as u8;
+        if offset == 1 {
+            self.port61.store(byte & 3, Ordering::Relaxed);
+            self.pit.set_channel2_gate(byte & 1 != 0);
+            return;
+        }
         if offset == 4 {
             let mut st = self.state.lock().unwrap();
             match byte {

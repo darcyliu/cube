@@ -12,7 +12,7 @@ or `--net none` to omit the NIC.
 
 ```sh
 make all
-sudo ./target/debug/vmm \
+sudo ./target/debug/cube \
   --uefi firmware/OVMF_CODE.fd \
   --disk freebsd-installed.img \
   --cpus 2 \
@@ -33,9 +33,9 @@ resolvers. The VMM does not.
 make all
 make vmnet-service          # as your user; the recipe runs sudo on the service only
 make vmnet-service SUBNET=192.168.18.0/24   # ask vmnet for this NAT range
-./target/debug/vmm --uefi --disk freebsd-installed.img --net vmnet-proxy --mac 52:54:00:12:34:56
+./target/debug/cube --uefi --disk freebsd-installed.img --net vmnet-proxy --mac 52:54:00:12:34:56
 # second guest:
-./target/debug/vmm --uefi --disk other.img --net vmnet-proxy --mac 52:54:00:12:34:57
+./target/debug/cube --uefi --disk other.img --net vmnet-proxy --mac 52:54:00:12:34:57
 ```
 
 Do not `sudo` a `--net vmnet-proxy` process. The socket owner is the user who
@@ -51,7 +51,7 @@ the address. DHCP DNS is left as the router sent it.
 ```sh
 make vmnet-service-bridge            # default-route interface
 make vmnet-service-bridge IFACE=en7  # explicit Ethernet interface
-./target/debug/vmm --uefi --disk freebsd-installed.img --net vmnet-proxy --mac 52:54:00:12:34:56
+./target/debug/cube --uefi --disk freebsd-installed.img --net vmnet-proxy --mac 52:54:00:12:34:56
 ```
 
 Wi-Fi can be that interface. On this Mac, `vmm --vmnet-service --bridge`
@@ -78,15 +78,15 @@ subnet can reach the internet.
 
 **Bridged (LAN DHCP, no host PF NAT):**
 ```sh
-sudo ./target/debug/vmm ... --net bridge        # default outbound iface (route get default)
-sudo ./target/debug/vmm ... --net bridge:en0    # explicit iface
+sudo ./target/debug/cube ... --net bridge        # default outbound iface (route get default)
+sudo ./target/debug/cube ... --net bridge:en0    # explicit iface
 ```
 Guest gets an address from your LAN router. Creating the interface still needs
 root, or `com.apple.vm.networking` on the binary. Bridge only removes the PF
 NAT step. The ad-hoc signature does not carry that entitlement, so bridge stays:
 
 ```sh
-sudo ./target/debug/vmm \
+sudo ./target/debug/cube \
   --uefi firmware/OVMF_CODE.fd \
   --disk freebsd-installed.img \
   --cpus 2 \
@@ -105,7 +105,7 @@ Codesigning details: [entitlements.md](entitlements.md).
 Use a repeatable rule with numeric host and guest addresses:
 
 ```sh
-sudo ./target/debug/vmm \
+sudo ./target/debug/cube \
   --uefi firmware/OVMF_CODE.fd \
   --disk freebsd-installed.img \
   --cpus 2 \
@@ -240,7 +240,7 @@ To avoid manual `pfctl` commands, shell mounts, and manual route additions in fu
 In-process `--net vmnet` installs the PF anchor. The command is:
 
 ```sh
-sudo ./target/debug/vmm \
+sudo ./target/debug/cube \
   --uefi firmware/OVMF_CODE.fd \
   --disk freebsd-installed.img \
   --cpus 2 \

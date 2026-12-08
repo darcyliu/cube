@@ -2,17 +2,19 @@
 
 #![allow(dead_code)]
 
-use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 
 /// Intel Mac hosts use 4 KiB pages. `hv_vm_map` requires that alignment.
 pub const GUEST_PAGE_SIZE: usize = 0x1000;
 
+pub const LOW_RAM_LIMIT: u64 = 3 << 30;
+pub const HIGH_RAM_BASE: u64 = 1 << 32;
+
 pub struct GuestMemory {
     ptr: NonNull<u8>,
-    layout: Layout,
     guest_base: u64,
     size: usize,
+    low_size: usize,
 }
 
 unsafe impl Send for GuestMemory {}
@@ -28,20 +30,9 @@ impl GuestMemory {
             .map(|n| n & !(GUEST_PAGE_SIZE - 1))
             .filter(|&n| n > 0 && guest_base.checked_add(n as u64).is_some())
             .ok_or_else(|| "guest memory size is zero or overflows".to_string())?;
-        let layout = Layout::from_size_align(size, GUEST_PAGE_SIZE)
-            .map_err(|_| "guest memory alignment failed".to_string())?;
-        let raw_ptr = unsafe { alloc_zeroed(layout) };
-        let ptr =
-            NonNull::new(raw_ptr).ok_or_else(|| "guest memory allocation failed".to_string())?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), bytes.len());
-        }
-        Ok(Self {
-            ptr,
-            layout,
-            guest_base,
-            size,
-        })
+        let mem = Self::map(guest_base, size)?;
+        mem.write(guest_base, bytes)?;
+        Ok(mem)
     }
 
     /// Page-aligned zeroed buffer. Does not call `hv_vm_map`.
@@ -53,17 +44,32 @@ impl GuestMemory {
         {
             return Err("guest memory base is misaligned or overflows".into());
         }
-        let layout = Layout::from_size_align(size, GUEST_PAGE_SIZE)
-            .map_err(|_| "guest memory alignment failed".to_string())?;
-        let raw_ptr = unsafe { alloc_zeroed(layout) };
-        let ptr =
-            NonNull::new(raw_ptr).ok_or_else(|| "guest memory allocation failed".to_string())?;
+        Self::map(guest_base, size)
+    }
+
+    fn map(guest_base: u64, size: usize) -> Result<Self, String> {
+        let raw = unsafe { libc::mmap(std::ptr::null_mut(), size,
+            libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0) };
+        if raw == libc::MAP_FAILED {
+            return Err(format!("mapping guest RAM: {}", std::io::Error::last_os_error()));
+        }
         Ok(Self {
-            ptr,
-            layout,
+            ptr: NonNull::new(raw.cast()).expect("nonzero mmap address"),
             guest_base,
             size,
+            low_size: size,
         })
+    }
+
+    /// Firmware RAM uses one backing allocation, split around the PCI aperture.
+    pub fn allocate_pc(size: usize) -> Result<Self, String> {
+        let mut ram = Self::allocate(0, size)?;
+        ram.low_size = size.min(LOW_RAM_LIMIT as usize);
+        Ok(ram)
+    }
+
+    pub fn low_size(&self) -> usize {
+        self.low_size
     }
 
     /// Host pointer passed to `hv_vm_map` by the binary.
@@ -81,14 +87,19 @@ impl GuestMemory {
 
     /// Validate by subtraction, so even a guest-supplied u64::MAX cannot wrap.
     pub fn checked_offset(&self, gpa: u64, len: usize) -> Result<usize, String> {
+        let (base, start, capacity) = if self.low_size < self.size && gpa >= HIGH_RAM_BASE {
+            (HIGH_RAM_BASE, self.low_size, self.size - self.low_size)
+        } else {
+            (self.guest_base, 0, self.low_size)
+        };
         let offset = gpa
-            .checked_sub(self.guest_base)
+            .checked_sub(base)
             .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n <= self.size && len <= self.size - n)
+            .filter(|&n| n <= capacity && len <= capacity - n)
             .ok_or_else(|| {
                 format!("Guest memory range out of bounds: GPA {gpa:#x}, length {len}")
             })?;
-        Ok(offset)
+        Ok(start + offset)
     }
 
     pub fn write(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
@@ -158,7 +169,7 @@ impl GuestMemory {
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         unsafe {
-            dealloc(self.ptr.as_ptr(), self.layout);
+            libc::munmap(self.ptr.as_ptr().cast(), self.size);
         }
     }
 }
@@ -166,6 +177,17 @@ impl Drop for GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_ram_rejects_dma_across_gap_and_accesses_upper_backing() {
+        let mut mem = GuestMemory::allocate(0, 2 * GUEST_PAGE_SIZE).unwrap();
+        mem.low_size = GUEST_PAGE_SIZE;
+        assert!(mem.checked_offset(GUEST_PAGE_SIZE as u64 - 1, 2).is_err());
+        assert!(mem.checked_offset(HIGH_RAM_BASE - 1, 1).is_err());
+        mem.write_u32(HIGH_RAM_BASE, 123).unwrap();
+        assert_eq!(mem.read_u32(HIGH_RAM_BASE).unwrap(), 123);
+        assert_eq!(mem.read_u32(0).unwrap(), 0);
+    }
 
     #[test]
     fn rounds_host_buffer_up_to_4k() {

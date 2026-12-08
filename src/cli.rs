@@ -7,13 +7,14 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::devices::display;
+use crate::devices::virtio::gpu::GpuMode;
 use crate::forward::ForwardRule;
 use crate::shared_fs::ShareConfig;
 
 pub const DEFAULT_RAM_MB: u32 = 1024;
 pub const MIN_RAM_MB: u32 = 128;
-/// PCI MMIO starts at `0xC0000000`. RAM is `[0, size)` and must not cross it.
-pub const MAX_RAM_MB: u32 = 3072;
+/// Guest CPUID reports 36 physical address bits. The PCI hole consumes one GiB.
+pub const MAX_RAM_MB: u32 = 63 * 1024;
 pub const DEFAULT_CPUS: u32 = 1;
 pub const MAX_CPUS: u32 = 16;
 
@@ -38,6 +39,7 @@ pub struct NetConfig {
     pub mac: [u8; 6],
     pub socket: Option<PathBuf>,
     pub ssh_port: Option<u16>,
+    pub queue_pairs: u32,
 }
 
 impl Default for NetConfig {
@@ -47,21 +49,31 @@ impl Default for NetConfig {
             mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
             socket: None,
             ssh_port: None,
+            queue_pairs: 1,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
+    /// Exit cleanly instead of restarting on a guest reset.
+    pub no_reboot: bool,
     pub boot: Boot,
     pub serial_log: Option<PathBuf>,
     pub cpus: u32,
+    pub blk_queues: u32,
+    pub gpu: GpuMode,
+    pub virtio_input: bool,
+    pub virtio_console: bool,
+    pub vsock: crate::devices::virtio::vsock::VsockConfig,
+    pub balloon_target: Option<u32>,
+    pub balloon_control: Option<PathBuf>,
     pub ram_mb: Option<u32>,
     pub disks: Vec<DiskSpec>,
     pub efi_vars: Option<PathBuf>,
     pub net: NetConfig,
     pub forwards: Vec<ForwardRule>,
-    pub share: Option<ShareConfig>,
+    pub share: Vec<ShareConfig>,
     pub vnc: Option<SocketAddr>,
     /// Guest framebuffer. Doubled when `--retina` is set; `None` is 1280x720.
     pub display: Option<(u32, u32)>,
@@ -111,7 +123,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 pub fn help_text() -> &'static str {
     "\
-vmm-intel: Intel-only x86_64 guest on macOS 10.15+ (Hypervisor.framework VMX).
+Cube: Intel-only x86_64 guest on macOS 10.15+ (Hypervisor.framework VMX).
 
 This fork does not run on Apple Silicon and must not be merged back into the
 AArch64 VMM.
@@ -122,19 +134,31 @@ Usage:
                          Firmware boot. PATH defaults to firmware/OVMF_CODE.fd.
 
 Options:
+  --no-reboot                  exit when the guest requests a reboot
   --disk, -d PATH[,cow][,ro]   virtio-blk image, repeatable
   --cdrom, --iso PATH          read-only virtio-blk, attached before --disk
   --cow                        PATH.cow overlay for every --disk (not with ro)
   --cpus, -c N                 vCPUs (default 1, max 16)
-  --ram, -m MB                 guest RAM in MiB (default 1024, max 3072)
+  --net-queue-pairs N          NIC RX/TX pairs (default 1, capped by vCPUs)
+  --console serial|virtio      host terminal transport after guest driver setup
+  --input usb|virtio           keyboard and tablet transport (default usb)
+  --gpu simple|virtio|none    select firmware graphics or a 2D PCI GPU
+  --vsock-cid CID              attach a virtio-vsock PCI function
+  --vsock-map PORT=PATH        route guest connections on host CID 2 to a Unix socket
+  --vsock-listen PATH          accept host connections to guest ports
+  --balloon-control PATH       runtime balloon target/status JSON socket
+  --balloon-target MiB         attach a PCI memory balloon with the given target
+  --blk-queues N               block request queues per disk (default 1, capped by vCPUs)
+  --ram, -m MB                 guest RAM in MiB (default 1024, max 64512)
   --net, -n MODE               vmnet | vmnet-proxy | bridge[:iface] | bridged[:iface] | tap:PATH | mock | none
   --vmnet-socket PATH          proxy socket for --net vmnet-proxy
   --mac ADDR                   guest MAC address
   --forward RULE               TCP HOST_IP:PORT=GUEST_IP:PORT
   --ssh-port PORT              localhost PORT to the guest DHCP address port 22
   --efi-vars PATH              variable store (default <first writable disk>.vars.fd, otherwise efi-vars.fd)
-  --share TAG PATH             one read-only virtio-9p folder
-  --share-rw TAG PATH          one read-write virtio-9p folder
+  --share-transport 9p|virtiofs  protocol for all shares (virtiofs is read-only)
+  --share TAG PATH             read-only virtio-9p folder (repeatable)
+  --share-rw TAG PATH          read-write virtio-9p folder (repeatable)
   --vnc [ADDR]                 loopback RFB server (default 127.0.0.1:5900)
   --gui native                 open a Cocoa window
                                UEFI with --vnc or --gui native attaches xHCI HID at 00:0a.0 (INTx GSI 24)
@@ -156,13 +180,22 @@ pub fn parse(args: &[String]) -> Cli {
     let mut payload: Option<Option<PathBuf>> = None;
     let mut uefi: Option<PathBuf> = None;
     let mut serial_log = None;
+    let mut blk_queues = 1;
+    let mut virtio_console = false;
+    let mut virtio_input = false;
+    let mut gpu = GpuMode::Simple;
+    let mut vsock = crate::devices::virtio::vsock::VsockConfig::default();
+    let mut balloon_target = None;
+    let mut balloon_control = None;
+    let mut net_pairs = 1;
     let mut cpus = DEFAULT_CPUS;
     let mut ram_mb = None;
     let mut cdrom: Option<PathBuf> = None;
     let mut disks = Vec::new();
     let mut global_cow = false;
     let mut efi_vars = None;
-    let mut share = None;
+    let mut share_transport = crate::shared_fs::ShareTransport::P9;
+    let mut share: Vec<ShareConfig> = Vec::new();
     let mut net_mode: Option<String> = None;
     let mut vmnet_socket: Option<PathBuf> = None;
     let mut mac = None;
@@ -171,11 +204,68 @@ pub fn parse(args: &[String]) -> Cli {
     let mut vnc = None;
     let mut display = None;
     let mut gui = false;
+    let mut no_reboot = false;
     let mut retina = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--help" | "-h" => return Cli::Help,
+            option @ ("--blk-queues" | "--net-queue-pairs") => {
+                let Some(count) = value_at(args, &mut i)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|n| (1..=16).contains(n))
+                else {
+                    return Cli::Error(format!("{option} must be 1 to 16"));
+                };
+                if option == "--blk-queues" {
+                    blk_queues = count;
+                } else {
+                    net_pairs = count;
+                }
+            }
+            "--console" => {
+                virtio_console = match value_at(args, &mut i) { Some("serial") => false, Some("virtio") => true,
+                    _ => return Cli::Error("--console requires serial or virtio".into()) };
+            }
+            "--input" => {
+                virtio_input = match value_at(args, &mut i) {
+                    Some("usb") => false, Some("virtio") => true,
+                    _ => return Cli::Error("--input requires usb or virtio".into()),
+                };
+            }
+            "--gpu" => {
+                gpu = match GpuMode::parse(value_at(args, &mut i).unwrap_or("")) {
+                    Ok(mode) => mode, Err(error) => return Cli::Error(error),
+                };
+            }
+            "--vsock-cid" => {
+                let Some(cid) = value_at(args, &mut i).and_then(|s| s.parse().ok())
+                    .filter(|&v| crate::devices::virtio::vsock::valid_guest_cid(v))
+                    else { return Cli::Error("--vsock-cid requires 3 through 4294967294".into()); };
+                vsock.cid = Some(cid);
+            }
+            "--vsock-listen" => {
+                let Some(path) = value_at(args, &mut i) else { return Cli::Error("--vsock-listen requires a socket path".into()); };
+                vsock.listen = Some(PathBuf::from(path));
+            }
+            "--vsock-map" => {
+                let Some((port, path)) = value_at(args, &mut i).and_then(|s| s.split_once('='))
+                    .and_then(|(p, path)| Some((p.parse::<u32>().ok()?, path)))
+                    .filter(|(p, path)| *p != 0 && !path.is_empty())
+                    else { return Cli::Error("--vsock-map requires PORT=PATH".into()); };
+                if vsock.maps.iter().any(|(p, _)| *p == port) { return Cli::Error("duplicate vsock port".into()); }
+                vsock.maps.push((port, PathBuf::from(path)));
+            }
+            "--balloon-control" => {
+                let Some(path) = value_at(args, &mut i) else { return Cli::Error("--balloon-control needs a socket path".into()); };
+                balloon_control = Some(PathBuf::from(path));
+            }
+            "--balloon-target" => {
+                let Some(target) = value_at(args, &mut i).and_then(|s| s.parse::<u32>().ok()) else {
+                    return Cli::Error("--balloon-target requires a size in MiB".into());
+                };
+                balloon_target = Some(target);
+            }
             "--cpus" | "-c" => {
                 let Some(text) = value_at(args, &mut i) else {
                     return Cli::Error("--cpus needs a count".into());
@@ -252,9 +342,17 @@ pub fn parse(args: &[String]) -> Cli {
                 };
                 efi_vars = Some(PathBuf::from(path));
             }
+            "--share-transport" => {
+                match value_at(args, &mut i)
+                    .and_then(|v| crate::shared_fs::ShareTransport::parse(v).ok())
+                {
+                    Some(mode) => share_transport = mode,
+                    None => return Cli::Error("--share-transport requires 9p or virtiofs".into()),
+                }
+            }
             "--share" | "--share-rw" => {
-                if share.is_some() {
-                    return Cli::Error("only one shared folder is supported".into());
+                if share.len() >= crate::devices::pci::MAX_SHARES {
+                    return Cli::Error("at most eight shared folders are supported".into());
                 }
                 let read_only = args[i] == "--share";
                 let Some(tag) = value_at(args, &mut i) else {
@@ -264,7 +362,10 @@ pub fn parse(args: &[String]) -> Cli {
                     return Cli::Error("--share/--share-rw requires TAG PATH".into());
                 };
                 match ShareConfig::new(tag, path, read_only) {
-                    Ok(config) => share = Some(config),
+                    Ok(config) if share.iter().any(|existing| existing.tag == config.tag) => {
+                        return Cli::Error(format!("duplicate share tag: {tag}"));
+                    }
+                    Ok(config) => share.push(config),
                     Err(message) => return Cli::Error(message),
                 }
             }
@@ -343,6 +444,7 @@ pub fn parse(args: &[String]) -> Cli {
                     Err(message) => return Cli::Error(format!("--display {message}")),
                 }
             }
+            "--no-reboot" => no_reboot = true,
             "--gui" => {
                 let Some(text) = value_at(args, &mut i) else {
                     return Cli::Error("--gui requires 'native'".into());
@@ -364,7 +466,8 @@ pub fn parse(args: &[String]) -> Cli {
     if retina && !gui {
         return Cli::Error("--retina requires --gui native".into());
     }
-    if display.is_some() && vnc.is_none() && !gui {
+    if gpu == GpuMode::None && (vnc.is_some() || gui) { return Cli::Error("--gpu none conflicts with a graphical console".into()); }
+    if display.is_some() && vnc.is_none() && !gui && gpu != GpuMode::Virtio {
         return Cli::Error("--display requires --vnc or --gui native".into());
     }
 
@@ -405,7 +508,18 @@ pub fn parse(args: &[String]) -> Cli {
     if let Some(bytes) = mac {
         net.mac = bytes;
     }
+    for export in &mut share {
+        if share_transport == crate::shared_fs::ShareTransport::VirtioFs
+            && (!export.read_only || export.tag.len() > 35)
+        {
+            return Cli::Error(
+                "virtiofs requires a read-only share and a tag of at most 35 bytes".into(),
+            );
+        }
+        export.transport = share_transport;
+    }
     net.socket = vmnet_socket;
+    net.queue_pairs = net_pairs.min(cpus);
     net.ssh_port = ssh_port;
     let mut images = Vec::new();
     // The ISO is vtbd0 even when --disk appears earlier on the command line.
@@ -417,10 +531,21 @@ pub fn parse(args: &[String]) -> Cli {
         });
     }
     images.extend(disks);
+    if virtio_console && !matches!(boot, Boot::Uefi(_)) { return Cli::Error("--console virtio requires firmware boot".into()); }
+    if virtio_input && !matches!(boot, Boot::Uefi(_)) { return Cli::Error("--input virtio requires firmware boot".into()); }
+    if gpu != GpuMode::Simple && !matches!(boot, Boot::Uefi(_)) { return Cli::Error("--gpu requires firmware boot".into()); }
+    if vsock.enabled() && !matches!(boot, Boot::Uefi(_)) { return Cli::Error("vsock requires firmware boot".into()); }
+    if balloon_control.is_some() { balloon_target.get_or_insert(0); }
+    if balloon_target.is_some_and(|mb| !matches!(boot, Boot::Uefi(_)) || mb >= ram_mb.unwrap_or(DEFAULT_RAM_MB)) {
+        return Cli::Error("--balloon-target requires firmware boot and a target smaller than guest RAM".into());
+    }
     Cli::Run(Run {
+        no_reboot,
         boot,
         serial_log,
         cpus,
+        blk_queues: blk_queues.min(cpus),
+        virtio_console, virtio_input, gpu, vsock, balloon_target, balloon_control,
         ram_mb,
         disks: images,
         efi_vars,
@@ -549,6 +674,13 @@ mod tests {
     }
 
     #[test]
+    fn no_reboot_is_opt_in_for_firmware_and_payload() {
+        assert!(!run(&["--uefi"]).no_reboot);
+        assert!(run(&["--uefi", "--no-reboot"]).no_reboot);
+        assert!(run(&["--payload", "--no-reboot"]).no_reboot);
+    }
+
+    #[test]
     fn help_lists_v1_flags_and_hides_the_dropped_ones() {
         let help = help_text();
         for flag in [
@@ -584,7 +716,7 @@ mod tests {
         assert!(help.contains("default 1"));
         assert!(help.contains("max 16"));
         assert!(help.contains("default 1024"));
-        assert!(help.contains("max 3072"));
+        assert!(help.contains("max 64512"));
         assert!(help.contains("10.15"));
         assert!(help.contains("Firmware boot"));
         assert!(help.contains("<first writable disk>.vars.fd"));
@@ -620,27 +752,30 @@ mod tests {
         assert!(run(&["--uefi", "-d", "disk.img,cow"]).disks[0].cow);
         assert!(error(&["--uefi", "--share"]).contains("TAG PATH"));
         let ro = run(&["--uefi", "--share", "work", "."]);
-        assert_eq!(ro.share.as_ref().map(|share| share.tag.as_str()), Some("work"));
-        assert!(ro.share.unwrap().read_only);
+        assert_eq!(
+            ro.share.first().map(|share| share.tag.as_str()),
+            Some("work")
+        );
+        assert!(ro.share[0].read_only);
         let rw = run(&["--uefi", "--share-rw", "work", "."]);
-        assert!(!rw.share.unwrap().read_only);
+        assert!(!rw.share[0].read_only);
         assert!(
-            error(&["--uefi", "--share", "work", ".", "--share-rw", "other", "."])
-                .contains("only one")
+            error(&["--uefi", "--share", "work", ".", "--share-rw", "work", "."])
+                .contains("duplicate share tag")
         );
     }
 
     #[test]
-    fn ram_stays_inside_the_pci_hole() {
+    fn firmware_ram_fits_guest_physical_address_width() {
         assert_eq!(ram_bytes(1024).unwrap(), 1024 * 1024 * 1024);
         assert_eq!(
             ram_bytes(DEFAULT_RAM_MB).unwrap(),
             crate::x86::UEFI_RAM_BYTES
         );
-        assert_eq!(ram_bytes(MAX_RAM_MB).unwrap(), 0xC000_0000);
+        assert_eq!(ram_bytes(MAX_RAM_MB).unwrap(), 63usize << 30);
         assert!(ram_bytes(127).is_err());
-        assert!(ram_bytes(3073).is_err());
-        assert!(error(&["--uefi", "--ram", "3073"]).contains("3072"));
+        assert!(ram_bytes(4096).is_ok());
+        assert!(error(&["--uefi", "--ram", "64513"]).contains("64512"));
         assert_eq!(run(&["--uefi", "-m", "1024"]).ram_mb, Some(1024));
         assert_eq!(run(&["--payload"]).ram_mb, None);
         assert_eq!(run(&["--cpus", "16", "--uefi"]).cpus, 16);

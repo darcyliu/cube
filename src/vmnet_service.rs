@@ -35,16 +35,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let parsed = parse_service_args(args)?;
     if unsafe { libc::geteuid() } != 0 {
         return Err(
-            "vmnet service requires root. Run `make vmnet-service`, or `sudo ./target/debug/vmm --vmnet-service` from your user shell."
+            "vmnet service requires root. Run `make vmnet-service`, or `sudo ./target/debug/cube --vmnet-service` from your user shell."
                 .into(),
         );
     }
     let user = invoking_user()?;
     let custom_socket = parsed.socket.is_some();
-    let path = parsed
-        .socket
-        .clone()
-        .unwrap_or_else(|| user.home.join("Library/Application Support/vmm/vmnet.sock"));
+    let path = parsed.socket.clone().unwrap_or_else(|| {
+        user.home
+            .join("Library/Application Support/cube/vmnet.sock")
+    });
     check_sun_path(&path)?;
 
     let mut port = match &parsed.net {
@@ -129,7 +129,7 @@ pub fn default_socket_path() -> Result<PathBuf, String> {
 
 pub fn socket_path_for(uid: u32) -> Result<PathBuf, String> {
     let (_name, home) = lookup_user(uid)?;
-    Ok(home.join("Library/Application Support/vmm/vmnet.sock"))
+    Ok(home.join("Library/Application Support/cube/vmnet.sock"))
 }
 
 enum ServiceNet {
@@ -286,7 +286,7 @@ fn invoking_user() -> Result<Invoker, String> {
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|uid| *uid != 0)
         .ok_or(
-            "missing SUDO_UID, or SUDO_UID=0. Run `make vmnet-service` as your user, or `sudo ./target/debug/vmm --vmnet-service` from a user shell.",
+            "missing SUDO_UID, or SUDO_UID=0. Run `make vmnet-service` as your user, or `sudo ./target/debug/cube --vmnet-service` from a user shell.",
         )?;
     let gid = std::env::var("SUDO_GID")
         .ok()
@@ -1089,7 +1089,8 @@ enum Admit {
 
 fn finish_hello(stream: &mut UnixStream, peer: u32, reg: &mut Registry) -> Admit {
     let HelloRead::Full(raw) = read_full_hello(stream) else {
-        eprintln!("[vmnet] debug: peer uid {peer} closed before ClientHello");
+        // Cube's service ownership check opens and immediately closes a socket
+        // to identify the listener process. It intentionally sends no hello.
         return Admit::Closed;
     };
     match server_hello_for_raw(reg, peer, &raw) {
@@ -1124,9 +1125,28 @@ fn peer_uid(fd: i32) -> io::Result<u32> {
     }
 }
 
+fn peer_disconnected(fd: i32) -> bool {
+    let mut byte = 0u8;
+    let result = unsafe {
+        libc::recv(
+            fd,
+            &mut byte as *mut u8 as *mut libc::c_void,
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    result == 0
+}
+
 fn adopt(table: &mut Table, mut stream: UnixStream) {
     let fd = stream.as_raw_fd();
     if let Err(err) = set_nosigpipe(fd) {
+        // Local status probes connect only long enough to inspect peer
+        // credentials. If one closes before accept, Darwin can return EINVAL
+        // while setting SO_NOSIGPIPE on the already-closed accepted socket.
+        if peer_disconnected(fd) {
+            return;
+        }
         eprintln!("[vmnet] {err}");
         return;
     }
@@ -1458,6 +1478,24 @@ fn log_counters(table: &Table, vmnet_err: u64) {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn detects_closed_status_probe_socket() {
+        let (probe, accepted) = UnixStream::pair().unwrap();
+        drop(probe);
+        assert!(peer_disconnected(accepted.as_raw_fd()));
+    }
+
+    #[test]
+    fn default_socket_uses_cube_application_support_directory() {
+        let uid = unsafe { libc::geteuid() };
+        let (_name, home) = lookup_user(uid).unwrap();
+        assert_eq!(
+            socket_path_for(uid).unwrap(),
+            home.join("Library/Application Support/cube/vmnet.sock")
+        );
+    }
 
     fn mac(last: u8) -> [u8; 6] {
         [0x52, 0x54, 0x00, 0x12, 0x34, last]
@@ -1733,19 +1771,21 @@ bridge100: flags=8a63<UP,BROADCAST,SMART,RUNNING,ALLMULTI,SIMPLEX,MULTICAST> mtu
     }
 
     #[test]
-    fn outq_keeps_partial_record_and_drops_65th() {
+    fn outq_keeps_partial_record_and_drops_over_capacity() {
+        use crate::vmnet_proto::CLIENT_OUTQ;
+
         let mut sw = ServiceSwitch::new();
         sw.attach(mac(1), 2048);
         sw.attach(mac(2), 2048);
-        for i in 0..64 {
+        for i in 0..CLIENT_OUTQ {
             let mut packet = frame(mac(2), mac(1));
             packet[20] = i as u8;
             sw.local_switch(&mac(1), &packet);
         }
-        assert_eq!(sw.clients[1].out.queued(), 64);
+        assert_eq!(sw.clients[1].out.queued(), CLIENT_OUTQ);
         sw.local_switch(&mac(1), &frame(mac(2), mac(1)));
         assert_eq!(sw.clients[1].out.drop_slow_client, 1);
-        assert_eq!(sw.clients[1].out.queued(), 64);
+        assert_eq!(sw.clients[1].out.queued(), CLIENT_OUTQ);
         assert!(sw.clients[0].out.queued() == 0);
 
         let mut written = Vec::new();
@@ -1762,7 +1802,7 @@ bridge100: flags=8a63<UP,BROADCAST,SMART,RUNNING,ALLMULTI,SIMPLEX,MULTICAST> mtu
             .unwrap();
         assert_eq!(written.len(), 3);
         assert!(!sw.clients[1].out.outbound().is_empty());
-        assert_eq!(sw.clients[1].out.queued(), 63);
+        assert_eq!(sw.clients[1].out.queued(), CLIENT_OUTQ - 1);
 
         sw.clients[1]
             .out
@@ -1773,7 +1813,7 @@ bridge100: flags=8a63<UP,BROADCAST,SMART,RUNNING,ALLMULTI,SIMPLEX,MULTICAST> mtu
             .unwrap();
         let mut ingress = ClientIngress::new(mac(1), 2048);
         let records = ingress.push(&written);
-        assert_eq!(records.len(), 64);
+        assert_eq!(records.len(), CLIENT_OUTQ);
         assert!(matches!(records[0], ClientRecord::Forward(_)));
         assert!(sw.clients[1].out.outbound().is_empty());
     }

@@ -1,4 +1,5 @@
 //! Bounded 9P2000.L server. Every export runs in a separate, unprivileged process.
+mod fuse;
 mod server;
 pub use server::{MAX_MESSAGE, Server};
 use std::io::{Read, Write};
@@ -7,8 +8,26 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShareTransport {
+    #[default]
+    P9,
+    VirtioFs,
+}
+
+impl ShareTransport {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "9p" => Ok(Self::P9),
+            "virtiofs" => Ok(Self::VirtioFs),
+            _ => Err("--share-transport requires 9p or virtiofs".into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShareConfig {
+    pub transport: ShareTransport,
     pub tag: String,
     pub path: PathBuf,
     pub read_only: bool,
@@ -28,6 +47,7 @@ impl ShareConfig {
             return Err(format!("share {tag}: export must be a directory"));
         }
         Ok(Self {
+            transport: ShareTransport::P9,
             tag: tag.into(),
             path,
             read_only,
@@ -68,12 +88,15 @@ impl Backend {
     }
     pub fn start(config: &ShareConfig) -> Result<Self, String> {
         let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-        cmd.arg("--internal-9p-worker")
-            .arg(&config.path)
-            .arg(if config.read_only { "ro" } else { "rw" })
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+        cmd.arg(match config.transport {
+            ShareTransport::P9 => "--internal-9p-worker",
+            ShareTransport::VirtioFs => "--internal-virtiofs-worker",
+        })
+        .arg(&config.path)
+        .arg(if config.read_only { "ro" } else { "rw" })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
         if unsafe { libc::geteuid() } == 0 {
             let uid = std::env::var("SUDO_UID")
                 .ok()
@@ -173,6 +196,15 @@ pub fn worker(args: &[String]) -> Result<(), String> {
             return Err(std::io::Error::last_os_error().to_string());
         }
     }
+    if args[1] == "--internal-virtiofs-worker" {
+        let mut server = fuse::Server::new(std::path::Path::new(&args[2]), args[3] == "ro")
+            .map_err(|e| e.to_string())?;
+        return serve_fuse(
+            &mut server,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+        );
+    }
     let mut server = server::Server::new(std::path::Path::new(&args[2]), args[3] == "ro")
         .map_err(|e| e.to_string())?;
     eprintln!(
@@ -206,6 +238,42 @@ pub fn worker(args: &[String]) -> Result<(), String> {
             Vec::new()
         } else {
             server.request(&request)
+        };
+        output
+            .write_all(&(response.len() as u32).to_le_bytes())
+            .and_then(|_| output.write_all(&response))
+            .and_then(|_| output.flush())
+            .map_err(|e| e.to_string())?;
+    }
+}
+
+fn serve_fuse(
+    server: &mut fuse::Server,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<(), String> {
+    output
+        .write_all(&[1])
+        .and_then(|_| output.flush())
+        .map_err(|e| e.to_string())?;
+    loop {
+        let mut size = [0; 4];
+        match input.read_exact(&mut size) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        }
+        let n = u32::from_le_bytes(size) as usize;
+        if n > MAX_MESSAGE {
+            return Err("oversize helper request".into());
+        }
+        let mut request = vec![0; n];
+        input.read_exact(&mut request).map_err(|e| e.to_string())?;
+        let response = if n == 0 {
+            server.reset();
+            Vec::new()
+        } else {
+            server.request(&request)?.unwrap_or_default()
         };
         output
             .write_all(&(response.len() as u32).to_le_bytes())

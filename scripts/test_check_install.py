@@ -60,12 +60,12 @@ ugen2.4: <QEMU Tablet Adomax Technology Co., Ltd> at usbus2
             vm.powered_off(time.monotonic() + 5)
 
     def test_poweroff_with_nonzero_exit_fails(self):
-        vm = self.machine("print('Guest requested PSCI SYSTEM_OFF'); raise SystemExit(1)")
+        vm = self.machine("print('[Cube] PM1 shutdown'); raise SystemExit(1)")
         with self.assertRaisesRegex(RuntimeError, "exit=1"):
             vm.powered_off(time.monotonic() + 5)
 
     def test_clean_poweroff(self):
-        vm = self.machine("print('Guest requested PSCI SYSTEM_OFF')")
+        vm = self.machine("print('[Cube] PM1 shutdown')")
         vm.powered_off(time.monotonic() + 5)
 
     def test_phase_timeout_terminates_only_owned_process(self):
@@ -187,7 +187,7 @@ ugen2.4: <QEMU Tablet Adomax Technology Co., Ltd> at usbus2
 
     def test_zfs_requires_firmware_before_allocating_disk(self):
         with self.assertRaises(SystemExit) as error:
-            self.invoke_main(lambda args, directory: self.fail("must not run"), "--filesystem", "zfs")
+            self.invoke_main(lambda args, directory: self.fail("must not run"), "--filesystem", "zfs", "--firmware", "/missing.fd")
         self.assertEqual(error.exception.code, 2)
         self.assertEqual(list(self.directory.glob("vmm-install-*")), [])
 
@@ -219,8 +219,7 @@ ugen2.4: <QEMU Tablet Adomax Technology Co., Ltd> at usbus2
         line = direct_command(args, directory)
         self.assertEqual(line, " ".join([
             "/usr/local/bin/vmm",
-            "--freebsd", "/tmp/vms/work/boot/kernel/kernel",
-            "--multiuser",
+            "--uefi", "--efi-vars", "/tmp/vms/work/efi-vars.fd",
             "--disk", "/tmp/vms/work/installed.img",
             "--ram", "4096", "--cpus", "4",
             "--net", "vmnet-proxy",
@@ -279,7 +278,7 @@ ugen2.4: <QEMU Tablet Adomax Technology Co., Ltd> at usbus2
         wrapper = Path(__file__).with_name("unattended-plasma-install.sh")
         result = subprocess.run(["bash", str(wrapper), "--help"], capture_output=True,
                                 text=True, check=True, timeout=10)
-        self.assertIn("--iso FREEBSD-ARM64-DISC1.ISO", result.stdout)
+        self.assertIn("--iso FREEBSD-AMD64-DISC1.ISO", result.stdout)
         source = wrapper.read_text()
         self.assertIn("--desktop-environment plasma", source)
         self.assertIn("--disk-gib 20 --ram 4096 --cpus 4", source)
@@ -366,19 +365,17 @@ ugen2.4: <QEMU Tablet Adomax Technology Co., Ltd> at usbus2
         self.invoke_main(installed, "--desktop-environment", "plasma", "--keep")
         run = next(self.directory.glob("vmm-install-*"))
         config = json.loads((run / "reuse-vm.json").read_text())
-        self.assertEqual(config["boot"], {"mode": "freebsd", "kernel": "boot/kernel/kernel",
-                                          "multiuser": True})
+        self.assertEqual(config["boot"], {"mode": "uefi"})
         self.assertEqual(config["disks"], [{"path": "installed.img"}])
         self.assertEqual(config["network"]["mode"], "vmnet-proxy")
         self.assertEqual(config["vnc"]["bind"], "127.0.0.1:5901")
-        self.assertTrue((run / config["boot"]["kernel"]).is_file())
         self.assertTrue((run / config["disks"][0]["path"]).is_file())
         options = SimpleNamespace(binary=None, ram=None, cpus=None, disk=None, net=None,
                                   mac=None, ssh_port=None, forward=None, vnc=None,
                                   display=None, efi_vars=None, sudo=False)
         spec = vmmctl.launch_spec(run / "reuse-vm.json", run / "state", options)
         self.assertIn(str((run / "installed.img").resolve()), spec["command"])
-        self.assertIn(str((run / "boot/kernel/kernel").resolve()), spec["command"])
+        self.assertIn(str(vmmctl.REPO / "firmware" / "OVMF_CODE.fd"), spec["command"])
         self.assertEqual(spec["shutdown"]["identity_file"], str((run / "id_ed25519").resolve()))
 
     def test_seed_selects_ufs_or_efi_zfs(self):
@@ -397,11 +394,11 @@ ugen2.4: <QEMU Tablet Adomax Technology Co., Ltd> at usbus2
             config = capture.read_text()
             self.assertIn('export nonInteractive="YES"', config)
             if filesystem == "ufs":
-                self.assertIn('PARTITIONS="vtbd0"', config)
+                self.assertIn('PARTITIONS="vtbd1"', config)
                 self.assertNotIn("ZFSBOOT_DISKS", config)
             else:
                 self.assertNotIn("PARTITIONS=", config)
-                self.assertIn('export ZFSBOOT_DISKS="vtbd0"', config)
+                self.assertIn('export ZFSBOOT_DISKS="vtbd1"', config)
                 self.assertIn('export ZFSBOOT_BOOT_TYPE="UEFI"', config)
                 self.assertIn('sysrc zfs_enable="YES"', config)
                 self.assertIn('zfs_load="YES"', config)
