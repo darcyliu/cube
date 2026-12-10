@@ -175,6 +175,10 @@ pub enum ConfigCommands {
 
 #[derive(Parser, Debug, Clone)]
 pub struct StartArgs {
+    /// Print resolved engine arguments as JSON without starting the VM
+    #[arg(long)]
+    pub print_command: bool,
+
     /// Path to JSON VM configuration file or VM name
     pub config: PathBuf,
 

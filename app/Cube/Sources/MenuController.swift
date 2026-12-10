@@ -327,40 +327,18 @@ class MenuController: NSObject {
     
     @objc private func openTerminalInProject() {
         let home = NSHomeDirectory()
-        let binDir = "\(home)/.local/bin"
-        try? FileManager.default.createDirectory(atPath: binDir, withIntermediateDirectories: true)
-        
-        // 1. Always prefer the signed binary inside the app bundle
-        let symlinkPath = "\(binDir)/cube"
-        let devCube = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("target/debug/cube").path
-        let cubeTarget = ServiceManager.shared.findCubeBinary() ??
-            (FileManager.default.isExecutableFile(atPath: devCube) ? devCube : nil)
-        
-        if let target = cubeTarget {
-            try? FileManager.default.removeItem(atPath: symlinkPath)
-            try? FileManager.default.createSymbolicLink(atPath: symlinkPath, withDestinationPath: target)
-        }
-
-        // 2. Always prefer the bundled cubectl binary
-        let cubectlSymlink = "\(binDir)/cubectl"
-        if let cubectlTarget = VMManager.shared.findCubectlBinary() {
-            try? FileManager.default.removeItem(atPath: cubectlSymlink)
-            try? FileManager.default.createSymbolicLink(atPath: cubectlSymlink, withDestinationPath: cubectlTarget)
-        }
-        
+        let binDir = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS").path
         let appSupport = "\(home)/Library/Application Support/cube"
-        try? FileManager.default.createDirectory(atPath: appSupport, withIntermediateDirectories: true)
         let scriptPath = "\(appSupport)/open-terminal.command"
         
-        // 3. Resolve working directory: prefer ~/Cube (or configured vmsDirectory), fallback to $HOME
+        // Open the configured VM directory when it exists.
         let vmsDir = VMManager.shared.vmsDirectory
         let workingDir = FileManager.default.fileExists(atPath: vmsDir) ? vmsDir : home
         
         let scriptContent = """
         #!/bin/bash
-        cd "\(workingDir)"
-        export PATH="$HOME/.local/bin:$PATH"
+        cd \(workingDir.shellEscaped)
+        export PATH=\(binDir.shellEscaped):"$PATH"
         clear
         echo "=================================================="
         echo "  Cube Environment"
@@ -376,12 +354,17 @@ class MenuController: NSObject {
         echo "  cubectl --help             - view cubectl commands"
         echo "  cube --help                - view hypervisor engine options"
         echo ""
-        exec "${SHELL:-/bin/zsh}" -l
+        exec "${SHELL:-/bin/zsh}" -i
         """
         
-        try? scriptContent.write(toFile: scriptPath, atomically: true, encoding: .utf8)
-        let permissions = [FileAttributeKey.posixPermissions: 0o755]
-        try? FileManager.default.setAttributes(permissions, ofItemAtPath: scriptPath)
+        do {
+            try FileManager.default.createDirectory(atPath: appSupport, withIntermediateDirectories: true)
+            try scriptContent.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptPath)
+        } catch {
+            NSAlert(error: error).runModal()
+            return
+        }
         
         let termAppUrl = VMManager.shared.resolveTerminalAppURL()
         let scriptUrl = URL(fileURLWithPath: scriptPath)
@@ -488,7 +471,7 @@ class MenuController: NSObject {
 
                 if vm.isRunning {
                     let cfg = vm.loadConfig()
-                    let effectiveSSH = vm.ssh_port ?? cfg.sshPort
+                    let effectiveSSH = vm.sshEndpoint?.port
                     if let sshPort = effectiveSSH {
                         let sshItem = NSMenuItem(title: "Connect via SSH (port \(sshPort))", action: #selector(openSSHAction(_:)), keyEquivalent: "")
                         sshItem.representedObject = vm

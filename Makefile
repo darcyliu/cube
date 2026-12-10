@@ -39,7 +39,7 @@ verify-cubectl:
 MACOS_TARGET ?= arm64-apple-macos15.0
 
 .PHONY: test-vm-management
-test-vm-management:
+test-vm-management: build
 	@mkdir -p target/swift-cache
 	swiftc -target $(MACOS_TARGET) -module-cache-path target/swift-cache \
 		$(filter-out app/Cube/Sources/main.swift,$(wildcard app/Cube/Sources/*.swift)) \
@@ -47,7 +47,7 @@ test-vm-management:
 	target/vm-management-tests
 
 .PHONY: test-dashboard-layout
-test-dashboard-layout:
+test-dashboard-layout: build
 	@mkdir -p target/swift-cache
 	swiftc -target $(MACOS_TARGET) -module-cache-path target/swift-cache \
 		$(filter-out app/Cube/Sources/main.swift,$(wildcard app/Cube/Sources/*.swift)) \
@@ -74,6 +74,9 @@ sign-networking: build
 		CUBE_BIN="$(CUBE_BIN)" ./scripts/sign-networking.sh
 
 # Native macOS Menu Bar app to host vmnet-service / vmnet-service-bridge
+ifeq ($(DIST),1)
+app: fetch-uefi
+endif
 app:
 	DIST=$(DIST) $(MAKE) build sign
 	@mkdir -p "$(CUBE_APP)"/Contents/MacOS "$(CUBE_APP)"/Contents/Resources target/swift-cache
@@ -97,6 +100,7 @@ app:
 	cp app/Cube/Resources/AppIcon.icns "$(CUBE_APP)"/Contents/Resources/AppIcon.icns
 	[ -f app/Cube/Resources/Credits.rtf ] && cp app/Cube/Resources/Credits.rtf "$(CUBE_APP)"/Contents/Resources/Credits.rtf || true
 	./scripts/embed-cube-helper.sh "$(CUBE_BIN)" "$(CUBE_APP)"
+	@if [ "$(DIST)" = "1" ]; then cmp firmware/QEMU_EFI.fd "$(CUBE_APP)/Contents/Resources/firmware/QEMU_EFI.fd"; fi
 	@if [ "$(DIST)" = "1" ] || [ -n "$(PROFILE)" ] || ls *.provisionprofile >/dev/null 2>&1; then \
 		echo "[Cube] Provisioning profile detected, signing with Developer identity & com.apple.vm.networking..."; \
 		IDENTITY="$(IDENTITY)" PROFILE="$(PROFILE)" BUNDLE_ID="$(BUNDLE_ID)" TEAM_ID="$(TEAM_ID)" DIST="$(DIST)" \
@@ -260,15 +264,14 @@ release:
 # Downloads QEMU aarch64 EDK2 code flash + empty vars store.
 fetch-uefi:
 	@mkdir -p firmware
-	@if [ ! -f firmware/QEMU_EFI.fd ]; then \
-		echo "[Cube] Fetching QEMU edk2-aarch64-code.fd..."; \
-		curl -fSL --progress-bar -o /tmp/edk2-aarch64-code.fd.bz2 \
-			https://github.com/qemu/qemu/raw/v9.2.0/pc-bios/edk2-aarch64-code.fd.bz2; \
-		bunzip2 -c /tmp/edk2-aarch64-code.fd.bz2 > firmware/QEMU_EFI.fd; \
-		echo "[Cube] Wrote firmware/QEMU_EFI.fd ($$(wc -c < firmware/QEMU_EFI.fd) bytes)"; \
-	else \
-		echo "[Cube] firmware/QEMU_EFI.fd already present."; \
-	fi
+	@set -eu; if [ ! -s firmware/QEMU_EFI.fd ]; then \
+		tmp=$$(mktemp -d firmware/.edk2.XXXXXX); trap 'rm -rf "$$tmp"' EXIT; \
+		curl -fL -o "$$tmp/code.bz2" https://raw.githubusercontent.com/qemu/qemu/v9.2.0/pc-bios/edk2-aarch64-code.fd.bz2; \
+		bunzip2 -c "$$tmp/code.bz2" > "$$tmp/code.fd"; \
+		test "$$(wc -c < "$$tmp/code.fd")" -eq 67108864; \
+		mv "$$tmp/code.fd" firmware/QEMU_EFI.fd; \
+	fi; \
+	test "$$(wc -c < firmware/QEMU_EFI.fd)" -eq 67108864 || { echo "Invalid firmware/QEMU_EFI.fd size" >&2; exit 1; }
 	@if [ ! -f firmware/QEMU_VARS.fd ]; then \
 		dd if=/dev/zero of=firmware/QEMU_VARS.fd bs=1m count=64 status=none; \
 		echo "[Cube] Created empty firmware/QEMU_VARS.fd (64 MiB)"; \

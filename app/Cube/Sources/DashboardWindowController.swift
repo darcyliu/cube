@@ -259,6 +259,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
     private var vncButton: NSButton!
     private var logsButton: NSButton!
     private var commandsButton: NSButton!
+    private var editSettingsButton: NSButton!
     private var deleteButton: NSButton!
 
     // Hardware Card
@@ -272,6 +273,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
     // Network Card
     private var netModeLabel: NSTextField!
     private var ipLabel: NSTextField!
+    private var copySSHBtn: NSButton!
     private var sshCommandLabel: NSTextField!
     private var vncLabel: NSTextField!
     private var sharesListLabel: NSTextField!
@@ -827,6 +829,8 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
 
         vmNameLabel = NSTextField(labelWithString: "VM Name")
         vmNameLabel.translatesAutoresizingMaskIntoConstraints = false
+        vmNameLabel.lineBreakMode = .byTruncatingTail
+        vmNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         vmNameLabel.font = CubeTokens.heroTitleFont
         vmNameLabel.textColor = CubeTokens.primaryText
         detailContentView.addSubview(vmNameLabel)
@@ -854,10 +858,15 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
         startStopButton = NSButton(title: "Start VM", target: self, action: #selector(toggleVMClicked))
         startStopButton.translatesAutoresizingMaskIntoConstraints = false
         startStopButton.bezelStyle = .rounded
-        startStopButton.image = NSImage(systemSymbolName: "play.fill", accessibilityDescription: nil)?.withSymbolConfiguration(btnSymbolConfig)
         startStopButton.imagePosition = .imageLeading
         startStopButton.imageHugsTitle = true
         startStopButton.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+
+        // Reserve enough toolbar space for either title and symbol.
+        configureStartStopButton(running: true)
+        let stopWidth = startStopButton.intrinsicContentSize.width
+        configureStartStopButton(running: false)
+        startStopButton.widthAnchor.constraint(equalToConstant: ceil(max(stopWidth, startStopButton.intrinsicContentSize.width))).isActive = true
 
         sshButton = NSButton(title: "SSH Terminal", target: self, action: #selector(sshClicked))
         sshButton.translatesAutoresizingMaskIntoConstraints = false
@@ -915,6 +924,14 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
         hwTitle.textColor = CubeTokens.secondaryText
         hwCard.addSubview(hwTitle)
 
+        editSettingsButton = NSButton(title: "Edit Settings…", target: self, action: #selector(editSettingsClicked))
+        editSettingsButton.translatesAutoresizingMaskIntoConstraints = false
+        editSettingsButton.bezelStyle = .rounded
+        editSettingsButton.controlSize = .small
+        editSettingsButton.font = NSFont.systemFont(ofSize: 11)
+        editSettingsButton.isEnabled = false
+        hwCard.addSubview(editSettingsButton)
+
         let showDiskBtn = NSButton(title: "Show in Finder", target: self, action: #selector(revealDiskClicked))
         showDiskBtn.translatesAutoresizingMaskIntoConstraints = false
         showDiskBtn.bezelStyle = .rounded
@@ -955,7 +972,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
         copyIPBtn.imageHugsTitle = true
         netCard.addSubview(copyIPBtn)
 
-        let copySSHBtn = NSButton(title: "Copy", target: self, action: #selector(copySSHClicked(_:)))
+        copySSHBtn = NSButton(title: "Copy", target: self, action: #selector(copySSHClicked(_:)))
         copySSHBtn.translatesAutoresizingMaskIntoConstraints = false
         copySSHBtn.bezelStyle = .rounded
         copySSHBtn.controlSize = .small
@@ -1049,7 +1066,12 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
 
             hwTitle.topAnchor.constraint(equalTo: hwCard.topAnchor, constant: 14),
             hwTitle.leadingAnchor.constraint(equalTo: hwCard.leadingAnchor, constant: 18),
-            hwTitle.trailingAnchor.constraint(lessThanOrEqualTo: showDiskBtn.leadingAnchor, constant: -12),
+            hwTitle.trailingAnchor.constraint(lessThanOrEqualTo: editSettingsButton.leadingAnchor, constant: -12),
+
+            editSettingsButton.trailingAnchor.constraint(equalTo: hwCard.trailingAnchor, constant: -18),
+            editSettingsButton.centerYAnchor.constraint(equalTo: hwTitle.centerYAnchor),
+            editSettingsButton.widthAnchor.constraint(equalToConstant: 112),
+            editSettingsButton.heightAnchor.constraint(equalToConstant: 21),
 
             showDiskBtn.trailingAnchor.constraint(equalTo: hwCard.trailingAnchor, constant: -18),
             showDiskBtn.centerYAnchor.constraint(equalTo: diskPathLabel.centerYAnchor),
@@ -1195,6 +1217,8 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
         val.font = CubeTokens.bodyValueFont
         val.textColor = CubeTokens.primaryText
         val.isSelectable = true
+        // Truncate long values before the split view moves the sidebar divider.
+        val.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         val.lineBreakMode = .byTruncatingMiddle
         card.addSubview(val)
 
@@ -1228,8 +1252,6 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
 
             if let selected = self.selectedVMName,
                let vm = vms.first(where: { $0.name == selected }) {
-                self.emptyStateView.isHidden = true
-                self.detailView.isHidden = false
                 self.updateDetailView(with: vm)
 
                 // Update table selection
@@ -1248,14 +1270,23 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
         }
     }
 
-    private func updateDetailView(with vm: VMInfo) {
+    private func configureStartStopButton(running: Bool) {
+        let symbol = running ? "power" : "play.fill"
+        let config = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        startStopButton.title = running ? "Stop VM" : "Start VM"
+        startStopButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+    }
+
+    func updateDetailView(with vm: VMInfo) {
+        emptyStateView.isHidden = true
+        detailView.isHidden = false
         vmNameLabel.stringValue = vm.name
         let isRunning = vm.isRunning
         let badgeText: String
         let badgeColor: NSColor
         let bgColor: NSColor
 
-        let btnSymbolConfig = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        configureStartStopButton(running: isRunning)
 
         if isRunning {
             let pidStr = vm.pid.map { " (PID \($0))" } ?? ""
@@ -1263,11 +1294,6 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
             badgeColor = CubeTokens.runningGreen
             bgColor = CubeTokens.runningGreen.withAlphaComponent(0.18)
             statusBadge.layer?.borderColor = CubeTokens.runningGreen.withAlphaComponent(0.55).cgColor
-            startStopButton.title = "Stop VM"
-            startStopButton.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)?.withSymbolConfiguration(btnSymbolConfig)
-            startStopButton.imagePosition = .imageLeading
-            startStopButton.imageHugsTitle = true
-            sshButton.isEnabled = true
             vncButton.isEnabled = true
             commandsButton.isEnabled = true
         } else {
@@ -1275,11 +1301,6 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
             badgeColor = CubeTokens.secondaryText
             bgColor = CubeTokens.capsuleBackground
             statusBadge.layer?.borderColor = CubeTokens.capsuleBorder.cgColor
-            startStopButton.title = "Start VM"
-            startStopButton.image = NSImage(systemSymbolName: "play.fill", accessibilityDescription: nil)?.withSymbolConfiguration(btnSymbolConfig)
-            startStopButton.imagePosition = .imageLeading
-            startStopButton.imageHugsTitle = true
-            sshButton.isEnabled = true
             vncButton.isEnabled = true
             commandsButton.isEnabled = true
         }
@@ -1294,6 +1315,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
         statusBadgeWidthConstraint?.constant = badgeWidth
 
         let cfg = vm.loadConfig()
+        editSettingsButton.isEnabled = vm.state.lowercased() == "stopped"
         let os = vm.os ?? cfg.os ?? "FreeBSD"
         osVersionLabel.stringValue = "\(os) (ARM64)"
         archLabel.stringValue = "ARM64 (Apple Silicon Hypervisor)"
@@ -1311,11 +1333,11 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
         netModeLabel.stringValue = cfg.netMode
         ipLabel.stringValue = vm.ip ?? (isRunning ? "Acquiring DHCP..." : "Offline")
 
-        let port = vm.ssh_port ?? cfg.sshPort ?? 2222
-        let host = (vm.ssh_port != nil || cfg.sshPort != nil) ? "127.0.0.1" : (vm.ip ?? "127.0.0.1")
-        let fullCmd = "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p \(port) root@\(host)"
-        sshCommandLabel.stringValue = fullCmd
-        sshCommandLabel.toolTip = fullCmd
+        let sshCommand = vm.sshCommand
+        sshButton.isEnabled = isRunning ? sshCommand != nil : cfg.netMode != "none"
+        copySSHBtn.isEnabled = sshCommand != nil
+        sshCommandLabel.stringValue = sshCommand ?? "Unavailable"
+        sshCommandLabel.toolTip = sshCommand
 
         if let vnc = vm.vnc ?? cfg.vnc {
             vncLabel.stringValue = vnc
@@ -1560,8 +1582,6 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
         if row >= 0 && row < vms.count {
             selectedVMName = vms[row].name
             updateDetailView(with: vms[row])
-            emptyStateView.isHidden = true
-            detailView.isHidden = false
         }
     }
 
@@ -1657,6 +1677,92 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
         }
     }
 
+    @objc private func editSettingsClicked() {
+        guard let name = selectedVMName,
+              let vm = VMManager.shared.vms.first(where: { $0.name == name }),
+              vm.state.lowercased() == "stopped" else { return }
+        let cfg = vm.loadConfig()
+
+        let cpuField = NSTextField(string: "\(cfg.cpus)")
+        cpuField.alignment = .right
+        cpuField.widthAnchor.constraint(equalToConstant: 92).isActive = true
+
+        let ramField = NSTextField(string: "\(cfg.ramMB)")
+        ramField.alignment = .right
+        ramField.widthAnchor.constraint(equalToConstant: 92).isActive = true
+
+        let gpuPopup = NSPopUpButton()
+        gpuPopup.addItems(withTitles: ["Simple framebuffer", "VirtIO-GPU", "No display"])
+        gpuPopup.autoenablesItems = false
+        gpuPopup.item(at: 2)?.isEnabled = cfg.vnc == nil
+        gpuPopup.item(at: 2)?.toolTip = "No display requires a VM without a VNC binding."
+        gpuPopup.selectItem(at: ["simple", "virtio", "none"].firstIndex(of: cfg.gpuMode) ?? 0)
+
+        let networkPopup = NSPopUpButton()
+        var networkModes = DetailedVMConfig.networkModes
+        if !networkModes.contains(cfg.netMode) { networkModes.append(cfg.netMode) }
+        networkPopup.addItems(withTitles: networkModes)
+        networkPopup.selectItem(withTitle: cfg.netMode)
+
+        func row(_ title: String, _ control: NSView) -> NSStackView {
+            let label = NSTextField(labelWithString: title)
+            label.font = NSFont.systemFont(ofSize: 12)
+            label.widthAnchor.constraint(equalToConstant: 116).isActive = true
+            let stack = NSStackView(views: [label, control])
+            stack.orientation = .horizontal
+            stack.alignment = .centerY
+            stack.spacing = 10
+            return stack
+        }
+
+        let form = NSStackView(views: [
+            row("vCPUs", cpuField),
+            row("RAM (MB)", ramField),
+            row("Display", gpuPopup),
+            row("Network", networkPopup)
+        ])
+        form.orientation = .vertical
+        form.alignment = .leading
+        form.spacing = 8
+        form.translatesAutoresizingMaskIntoConstraints = false
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 310, height: 116))
+        accessory.addSubview(form)
+        NSLayoutConstraint.activate([
+            form.leadingAnchor.constraint(equalTo: accessory.leadingAnchor),
+            form.trailingAnchor.constraint(equalTo: accessory.trailingAnchor),
+            form.topAnchor.constraint(equalTo: accessory.topAnchor),
+            form.bottomAnchor.constraint(equalTo: accessory.bottomAnchor)
+        ])
+
+        let alert = NSAlert()
+        alert.messageText = "Edit \(name) Settings"
+        alert.informativeText = "Changes take effect the next time this VM starts."
+        alert.accessoryView = accessory
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = cpuField
+        while alert.runModal() == .alertFirstButtonReturn {
+            guard let cpus = Int(cpuField.stringValue), let ram = Int(ramField.stringValue) else {
+                showError("Invalid VM Settings", "Enter whole numbers for vCPUs and RAM.")
+                continue
+            }
+            guard let current = VMManager.shared.vms.first(where: { $0.name == name }),
+                  current.config == vm.config, current.state.lowercased() == "stopped" else {
+                showError("Could Not Update VM", "Select a stopped VM to edit its settings.")
+                return
+            }
+            let gpu = ["simple", "virtio", "none"][gpuPopup.indexOfSelectedItem]
+            do {
+                try current.saveHardware(cpus: cpus, ramMB: ram, gpuMode: gpu,
+                                         networkMode: networkPopup.titleOfSelectedItem ?? "none")
+                reloadData()
+                return
+            } catch {
+                showError("Could Not Update VM", error.localizedDescription)
+            }
+        }
+    }
+
     @objc private func revealDiskClicked() {
         guard let name = selectedVMName,
               let vm = VMManager.shared.vms.first(where: { $0.name == name }) else { return }
@@ -1686,10 +1792,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, NSTableVi
     @objc private func copySSHClicked(_ sender: Any?) {
         guard let name = selectedVMName,
               let vm = VMManager.shared.vms.first(where: { $0.name == name }) else { return }
-        let cfg = vm.loadConfig()
-        let port = vm.ssh_port ?? cfg.sshPort ?? 2222
-        let host = (vm.ssh_port != nil || cfg.sshPort != nil) ? "127.0.0.1" : (vm.ip ?? "127.0.0.1")
-        let cmd = "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p \(port) root@\(host)"
+        guard let cmd = vm.sshCommand else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(cmd, forType: .string)

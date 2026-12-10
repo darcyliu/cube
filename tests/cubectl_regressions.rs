@@ -389,6 +389,45 @@ fn interactive_shutdown_captures_poweroff_log() {
 }
 
 #[test]
+fn network_override_does_not_publish_or_use_a_saved_ssh_forward() {
+    let f = Fixture::new();
+    f.file("fw", b"fw");
+    f.file("disk", b"disk");
+    f.file("key", b"key");
+    f.script("fake", "#!/bin/sh\nexec sleep 30\n");
+    f.config("offline", "disk");
+    let path = f.0.join("offline.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["network"] = serde_json::json!({"mode":"vmnet-proxy","ssh_port":2222});
+    config["shutdown"] = serde_json::json!({"identity_file":"key","port":2222});
+    fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let preview = f.run(&["start", "offline.json", "--net", "none", "--print-command"]);
+    success(&preview);
+    let argv: Vec<String> = serde_json::from_slice(&preview.stdout).unwrap();
+    assert!(!argv.iter().any(|arg| arg == "--ssh-port"));
+    assert!(!f.0.join("state").exists());
+
+    let _guest = ChildGuard::spawn(
+        f.cmd()
+            .args(["start", "offline.json", "--net", "none", "-i"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null()),
+    );
+    wait_for(|| String::from_utf8_lossy(&f.run(&["status", "offline"]).stdout).contains("running"));
+    let listed = f.run(&["list", "--json"]);
+    success(&listed);
+    let vms: Vec<serde_json::Value> = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(vms[0]["ssh_port"].is_null());
+    let ssh = f.run(&["ssh", "offline"]);
+    assert!(!ssh.status.success());
+    assert!(String::from_utf8_lossy(&ssh.stderr).contains("no active SSH forward"));
+    let shutdown = f.run(&["shutdown", "offline", "--timeout", "1"]);
+    assert!(!shutdown.status.success());
+    success(&f.run(&["stop", "offline", "--timeout", "1"]));
+}
+
+#[test]
 fn simultaneous_fixtures_with_identical_timestamps_are_isolated() {
     let barrier = std::sync::Barrier::new(16);
     let fixtures: Vec<_> = std::thread::scope(|scope| {

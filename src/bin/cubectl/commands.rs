@@ -1107,8 +1107,18 @@ pub fn do_start(args: StartArgs, state_root: &Path) -> Result<(), String> {
     let config: VmConfig = serde_json::from_str(&content)
         .map_err(|e| format!("json error in {:?}: {}", config_path, e))?;
 
-    fs::create_dir_all(state_root).map_err(|e| format!("cannot create state root: {}", e))?;
+    validate_vm_name(&config.name)?;
     let state_dir = state_root.join(&config.name);
+    if args.print_command {
+        let spec = build_launch_spec(&config_path, &config, &state_dir, &args)?;
+        println!(
+            "{}",
+            serde_json::to_string(&spec.command).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    fs::create_dir_all(state_root).map_err(|e| format!("cannot create state root: {}", e))?;
     fs::create_dir_all(&state_dir).map_err(|e| format!("cannot create state dir: {}", e))?;
 
     let root_meta = fs::symlink_metadata(state_root).map_err(|e| e.to_string())?;
@@ -1154,6 +1164,7 @@ pub fn do_start(args: StartArgs, state_root: &Path) -> Result<(), String> {
     )?;
 
     drop(util::lock_resources(&spec.resources)?);
+    ensure_cube_entitlements(Path::new(&spec.command[0]));
 
     if args.sudo {
         let status = Command::new("sudo").args(["-n", "true"]).output();
@@ -1282,14 +1293,15 @@ pub fn do_ssh(args: SshArgs, state_root: &Path) -> Result<(), String> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| args.target.clone());
 
-    let status = live_status(&state_dir).ok_or_else(|| {
+    let running_status = || live_status(&state_dir).filter(|s| s["state"] == "running");
+    let status = running_status().ok_or_else(|| {
         format!(
             "VM '{}' is not running. Start it first with 'cubectl start {}'",
             vm_name, vm_name
         )
     })?;
 
-    // Attempt to locate the config to extract shutdown credentials / ssh_port if present
+    // Attempt to locate the config to extract the SSH user and identity if present
     let config_path = explicit_config.or_else(|| find_config_for_target(&vm_name, state_root).ok());
     let vm_config = config_path.as_ref().and_then(|cp| {
         fs::read_to_string(&cp)
@@ -1297,41 +1309,19 @@ pub fn do_ssh(args: SshArgs, state_root: &Path) -> Result<(), String> {
             .and_then(|c| serde_json::from_str::<VmConfig>(&c).ok())
     });
 
-    // 1. Determine Port & Host
-    let (host, port) = if let Some(p) = args.port {
-        if p == 22 {
-            let ip = status
-                .get("ip")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty() && *s != "0.0.0.0");
-            (ip.unwrap_or("127.0.0.1").to_string(), 22)
-        } else {
-            ("127.0.0.1".to_string(), p)
-        }
-    } else {
-        let configured_ssh_port = status
-            .get("ssh_port")
-            .and_then(|p| p.as_u64())
-            .map(|p| p as u16)
-            .or_else(|| {
-                vm_config
-                    .as_ref()
-                    .and_then(|c| c.network.as_ref())
-                    .and_then(|n| n.ssh_port)
-            });
-
-        if let Some(port) = configured_ssh_port {
-            ("127.0.0.1".to_string(), port)
-        } else if let Some(ip) = status
-            .get("ip")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty() && *s != "0.0.0.0")
-        {
-            (ip.to_string(), 22)
-        } else {
-            // Default port forward fallback
-            ("127.0.0.1".to_string(), 2222)
-        }
+    let live_forward = status
+        .get("ssh_port")
+        .and_then(|p| p.as_u64())
+        .map(|p| p as u16);
+    let guest_ip = status
+        .get("ip")
+        .and_then(|v| v.as_str())
+        .filter(|ip| !ip.is_empty() && *ip != "0.0.0.0");
+    let (host, port) = match (args.port, live_forward, guest_ip) {
+        (Some(22), _, Some(ip)) | (None, None, Some(ip)) => (ip.to_string(), 22),
+        (Some(22), _, None) => return Err("VM has no guest IP address".into()),
+        (Some(port), _, _) | (None, Some(port), _) => ("127.0.0.1".to_string(), port),
+        _ => return Err("VM has no active SSH forward or guest IP address".into()),
     };
 
     // 2. Determine User
@@ -1379,6 +1369,13 @@ pub fn do_ssh(args: SshArgs, state_root: &Path) -> Result<(), String> {
             ));
         }
         std::thread::sleep(Duration::from_millis(500));
+    }
+
+    if args.wait {
+        require(
+            running_status().is_some_and(|s| s["id"] == status["id"]),
+            "VM stopped or restarted while waiting for SSH",
+        )?;
     }
 
     // 5. Build and exec ssh
@@ -1479,8 +1476,10 @@ fn enrich_vm_item(item: &mut serde_json::Value, state_root: &Path) {
                 obj.insert("config".into(), serde_json::json!(cp.to_string_lossy()));
             }
         }
-        let needs_ssh =
-            item.get("ssh_port").is_none() || item.get("ssh_port").map_or(false, |v| v.is_null());
+        let stopped = item.get("state").and_then(|s| s.as_str()) == Some("stopped");
+        let needs_ssh = stopped
+            && (item.get("ssh_port").is_none()
+                || item.get("ssh_port").map_or(false, |v| v.is_null()));
         let needs_vnc = item.get("vnc").is_none() || item.get("vnc").map_or(false, |v| v.is_null());
         let needs_os = item.get("os").is_none() || item.get("os").map_or(false, |v| v.is_null());
         if needs_ssh || needs_vnc || needs_os {

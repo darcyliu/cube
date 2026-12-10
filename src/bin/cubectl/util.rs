@@ -466,11 +466,20 @@ pub fn find_cube_binary(
     config_binary: Option<&str>,
     base: &Path,
 ) -> Result<PathBuf, String> {
+    let path = resolve_cube_binary(cli_binary, config_binary, base)?;
+    ensure_cube_entitlements(&path);
+    Ok(path)
+}
+
+pub fn resolve_cube_binary(
+    cli_binary: Option<&Path>,
+    config_binary: Option<&str>,
+    base: &Path,
+) -> Result<PathBuf, String> {
     // 1. Explicit CLI override
     if let Some(b) = cli_binary {
         let p = resolve_path(&b.to_string_lossy(), Path::new("."))?;
         if p.is_file() {
-            ensure_cube_entitlements(&p);
             return Ok(p);
         }
         return Err(format!("Cube binary not found via --binary: {:?}", p));
@@ -480,13 +489,11 @@ pub fn find_cube_binary(
     if let Some(b) = config_binary {
         if let Ok(p) = resolve_path(b, base) {
             if p.is_file() {
-                ensure_cube_entitlements(&p);
                 return Ok(p);
             }
         }
         if let Ok(p) = resolve_path(b, Path::new(".")) {
             if p.is_file() {
-                ensure_cube_entitlements(&p);
                 return Ok(p);
             }
         }
@@ -497,7 +504,6 @@ pub fn find_cube_binary(
         if let Some(parent) = current_exe.parent() {
             let candidate = parent.join("cube");
             if candidate.is_file() {
-                ensure_cube_entitlements(&candidate);
                 return Ok(candidate);
             }
         }
@@ -505,7 +511,6 @@ pub fn find_cube_binary(
             if let Some(parent) = resolved_exe.parent() {
                 let candidate = parent.join("cube");
                 if candidate.is_file() {
-                    ensure_cube_entitlements(&candidate);
                     return Ok(candidate);
                 }
             }
@@ -516,7 +521,6 @@ pub fn find_cube_binary(
     if let Some(home) = std::env::var_os("HOME") {
         let candidate = PathBuf::from(home).join(".local/bin/cube");
         if candidate.is_file() {
-            ensure_cube_entitlements(&candidate);
             return Ok(candidate);
         }
     }
@@ -526,7 +530,6 @@ pub fn find_cube_binary(
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("cube");
             if candidate.is_file() {
-                ensure_cube_entitlements(&candidate);
                 return Ok(candidate);
             }
         }
@@ -537,7 +540,6 @@ pub fn find_cube_binary(
         let candidate = Path::new(rel);
         if candidate.is_file() {
             if let Ok(p) = candidate.canonicalize() {
-                ensure_cube_entitlements(&p);
                 return Ok(p);
             }
         }

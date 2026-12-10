@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::StartArgs;
 use crate::util::{
-    canonical_path_str, default_vms_root, find_cube_binary, require, resolve_path, sha256_bytes,
+    canonical_path_str, default_vms_root, require, resolve_cube_binary, resolve_path, sha256_bytes,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,7 +277,7 @@ pub fn build_launch_spec(
     let base = config_path.parent().unwrap_or_else(|| Path::new("."));
 
     // 1. Resolve binary
-    let binary_path = find_cube_binary(
+    let binary_path = resolve_cube_binary(
         cli_overrides.binary.as_deref(),
         config.binary.as_deref(),
         base,
@@ -604,7 +604,20 @@ pub fn build_launch_spec(
     )?;
 
     // 10. Shutdown config
-    let shutdown = if let Some(ref s) = config.shutdown {
+    // A generated loopback shutdown endpoint follows the VM's own SSH forward.
+    // Network/port overrides may move or disable that forward for this launch.
+    let shutdown = config.shutdown.as_ref().and_then(|s| {
+        let uses_vm_forward = s.host == "127.0.0.1"
+            && net.ssh_port.is_some()
+            && (s.port.is_none() || s.port == net.ssh_port);
+        let port = if uses_vm_forward {
+            ssh_port?
+        } else {
+            s.port.or(ssh_port).unwrap_or(22)
+        };
+        Some((s, port))
+    });
+    let shutdown = if let Some((s, port)) = shutdown {
         let key_path = resolve_path(&s.identity_file, base)?;
         require(
             key_path.is_file(),
@@ -612,7 +625,7 @@ pub fn build_launch_spec(
         )?;
         Some(ResolvedShutdown {
             host: s.host.clone(),
-            port: s.port.or(ssh_port).unwrap_or(22),
+            port,
             user: s.user.clone(),
             identity_file: canonical_path_str(&key_path)?,
         })

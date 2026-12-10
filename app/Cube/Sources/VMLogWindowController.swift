@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import AppKit
 
@@ -20,6 +21,11 @@ class VMLogWindowController: NSWindowController, NSWindowDelegate, NSSearchField
     private var rawLogContent: String = ""
     private var lastFileModificationDate: Date?
     private var lastFileSize: UInt64?
+    private var lastFileNumber: UInt64?
+    private var loadGeneration = 0
+    private var isLoading = false
+    private let logQueue = DispatchQueue(label: "cube.log-reader", qos: .utility)
+    static let maximumLogBytes = 512 * 1024
 
     private struct ClearedLogPosition {
         let byteOffset: UInt64
@@ -93,6 +99,8 @@ class VMLogWindowController: NSWindowController, NSWindowDelegate, NSSearchField
 
     func windowWillClose(_ notification: Notification) {
         stopTimer()
+        loadGeneration += 1
+        isLoading = false
         let hasOtherWindows = PreferencesWindowController.shared.window?.isVisible == true ||
                               DashboardWindowController.shared.window?.isVisible == true ||
                               (NewVMWindowController.shared?.window?.isVisible == true)
@@ -331,6 +339,7 @@ class VMLogWindowController: NSWindowController, NSWindowDelegate, NSSearchField
         let vms = VMManager.shared.vms
         if vms.isEmpty {
             vmPicker.addItem(withTitle: "(No VMs)")
+            currentVMName = nil
             vmPicker.isEnabled = false
             return
         }
@@ -357,64 +366,91 @@ class VMLogWindowController: NSWindowController, NSWindowDelegate, NSSearchField
         return "\(home)/.local/state/cube/\(name)/\(currentLogType.filename)"
     }
 
+    /// Bound both disk reads and text layout cost, even for multi-gigabyte logs.
+    static func readLogTail(path: String, fileSize: UInt64, visibleOffset: UInt64) throws -> (text: String, omitted: Bool) {
+        let tailOffset = fileSize > UInt64(maximumLogBytes) ? fileSize - UInt64(maximumLogBytes) : 0
+        let offset = max(min(visibleOffset, fileSize), tailOffset)
+        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+        defer { try? handle.close() }
+        try handle.seek(toOffset: offset)
+        var data = Data(count: maximumLogBytes)
+        let count: Int = try data.withUnsafeMutableBytes { buffer in
+            var total = 0
+            while total < buffer.count {
+                let count = Darwin.read(handle.fileDescriptor, buffer.baseAddress!.advanced(by: total), buffer.count - total)
+                if count == 0 { break }
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                total += count
+            }
+            return total
+        }
+        data.count = count
+        // The tail may start inside a UTF-8 code point. Skip continuation bytes.
+        let bytes = data.drop(while: { $0 & 0xc0 == 0x80 })
+        return (cleanAnsiCodes(String(decoding: bytes, as: UTF8.self)), offset > visibleOffset)
+    }
+
     private func loadLogs(silent: Bool = false, resetPosition: Bool = false) {
+        if silent && isLoading { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         guard let path = currentLogPath else {
-            lastFileModificationDate = nil
-            lastFileSize = nil
+            isLoading = false
+            rawLogContent = ""
             setDisplayedText("No Virtual Machine selected.")
             statusLabel.stringValue = ""
             return
         }
-
-        let fileManager = FileManager.default
-        if !fileManager.fileExists(atPath: path) {
-            lastFileModificationDate = nil
-            lastFileSize = nil
-            rawLogContent = ""
-            setDisplayedText("Log file does not exist yet:\n\(path)\n\nLogs will appear once '\(currentVMName ?? "")' starts.")
-            statusLabel.stringValue = "Offline / Not started"
-            return
-        }
-
-        guard let attrs = try? fileManager.attributesOfItem(atPath: path),
-              let modDate = attrs[.modificationDate] as? Date,
-              let fileSizeNumber = attrs[.size] as? NSNumber else {
-            return
-        }
-        let fileSize = fileSizeNumber.uint64Value
-        let fileNumber = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
-
-        if silent && lastFileModificationDate == modDate && lastFileSize == fileSize {
-            return
-        }
-        lastFileModificationDate = modDate
-        lastFileSize = fileSize
-
-        var visibleByteOffset: UInt64 = 0
-        if let clearedPosition = clearedLogPositions[path] {
-            let fileWasReplaced = clearedPosition.fileNumber != nil &&
-                fileNumber != nil &&
-                clearedPosition.fileNumber != fileNumber
-            let fileWasTruncated = fileSize < clearedPosition.byteOffset
-            if fileWasReplaced || fileWasTruncated {
-                clearedLogPositions.removeValue(forKey: path)
-            } else {
-                visibleByteOffset = clearedPosition.byteOffset
+        isLoading = true
+        let cleared = clearedLogPositions[path]
+        let previousDate = lastFileModificationDate
+        let previousSize = lastFileSize
+        let previousNumber = lastFileNumber
+        logQueue.async { [weak self] in
+            do {
+                let attrs = try FileManager.default.attributesOfItem(atPath: path)
+                let modDate = attrs[.modificationDate] as? Date
+                let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                let fileNumber = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+                let unchanged = silent && previousDate == modDate && previousSize == fileSize && previousNumber == fileNumber
+                let clearedIsValid = cleared.map {
+                    $0.byteOffset <= fileSize && $0.fileNumber == fileNumber
+                } ?? false
+                let offset = clearedIsValid ? cleared!.byteOffset : 0
+                let tail = unchanged ? nil : try Self.readLogTail(path: path, fileSize: fileSize, visibleOffset: offset)
+                DispatchQueue.main.async {
+                    guard let self = self, self.loadGeneration == generation else { return }
+                    self.isLoading = false
+                    guard let tail = tail else { return }
+                    self.lastFileModificationDate = modDate
+                    self.lastFileSize = fileSize
+                    self.lastFileNumber = fileNumber
+                    if !clearedIsValid { self.clearedLogPositions.removeValue(forKey: path) }
+                    self.rawLogContent = tail.text
+                    if tail.text.isEmpty && offset > 0 {
+                        self.setDisplayedText("(View cleared. New output will append when the file updates)")
+                    } else {
+                        self.applyFilterAndDisplay(resetPosition: resetPosition)
+                    }
+                    self.statusLabel.stringValue = tail.omitted ? "Latest 512 KiB" : ByteCountFormatter.string(fromByteCount: Int64(clamping: fileSize), countStyle: .file)
+                    self.statusLabel.toolTip = tail.omitted ? "Showing only the latest 512 KiB. Use Finder to open the complete log. Filtering and Copy apply to the displayed tail." : path
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self = self, self.loadGeneration == generation else { return }
+                    self.isLoading = false
+                    self.lastFileModificationDate = nil
+                    self.lastFileSize = nil
+                    self.lastFileNumber = nil
+                    self.rawLogContent = ""
+                    let missing = (error as NSError).code == NSFileReadNoSuchFileError
+                    self.setDisplayedText(missing ? "Logs will appear once the VM starts.\n\n\(path)" : "Unable to read log:\n\(error.localizedDescription)")
+                    self.statusLabel.stringValue = missing ? "Waiting for log" : "Log unavailable"
+                }
             }
-        }
-
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
-            let safeOffset = min(visibleByteOffset, UInt64(data.count))
-            let visibleData = data.dropFirst(Int(safeOffset))
-            let content = String(decoding: visibleData, as: UTF8.self)
-            rawLogContent = VMLogWindowController.cleanAnsiCodes(content)
-            if rawLogContent.isEmpty && visibleByteOffset > 0 {
-                setDisplayedText("(View cleared. New output will append when the file updates)")
-            } else {
-                applyFilterAndDisplay(resetPosition: resetPosition)
-            }
-            let kb = Double(fileSize) / 1024.0
-            statusLabel.stringValue = String(format: "%.1f KB • %@", kb, modDate.formatted(date: .omitted, time: .standard))
         }
     }
 
@@ -517,6 +553,8 @@ class VMLogWindowController: NSWindowController, NSWindowDelegate, NSSearchField
     }
 
     @objc private func clearViewClicked() {
+        loadGeneration += 1
+        isLoading = false
         guard let path = currentLogPath else { return }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let fileSizeNumber = attrs[.size] as? NSNumber else {
@@ -530,6 +568,7 @@ class VMLogWindowController: NSWindowController, NSWindowDelegate, NSSearchField
         clearedLogPositions[path] = ClearedLogPosition(byteOffset: fileSize, fileNumber: fileNumber)
         lastFileModificationDate = attrs[.modificationDate] as? Date
         lastFileSize = fileSize
+        lastFileNumber = fileNumber
         rawLogContent = ""
         setDisplayedText("(View cleared. New output will append when file updates)")
         statusLabel.stringValue = "View cleared • log file retained"

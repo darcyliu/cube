@@ -32,8 +32,9 @@ class VMCommandsSheetController: NSWindowController, NSWindowDelegate {
     private var stackView: NSStackView!
     private var bottomBarView: NSView!
     private var commandTextView: NSTextView!
+    private var copyEngineBtn: NSButton!
     private var launchButton: NSButton!
-    private var displayMode: CubeCommandDisplayMode
+    private var displayMode: CubeCommandDisplayMode?
 
     deinit {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -42,7 +43,10 @@ class VMCommandsSheetController: NSWindowController, NSWindowDelegate {
     init(vm: VMInfo, parent: NSWindow? = nil) {
         self.vm = vm
         self.parentSheetWindow = parent
-        self.displayMode = vm.loadConfig().vnc == nil ? .native : .vnc
+        let config = vm.loadConfig()
+        if config.gpuMode != "none" {
+            displayMode = config.vnc == nil ? .native : .vnc
+        }
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
@@ -428,17 +432,17 @@ class VMCommandsSheetController: NSWindowController, NSWindowDelegate {
         card.addSubview(displayLabel)
 
         let displayControl = NSSegmentedControl(
-            labels: ["VNC", "Native"],
+            labels: displayMode == nil ? ["Headless"] : ["VNC", "Native"],
             trackingMode: .selectOne,
             target: self,
             action: #selector(displayModeChanged(_:))
         )
         displayControl.translatesAutoresizingMaskIntoConstraints = false
-        displayControl.selectedSegment = displayMode == .vnc ? 0 : 1
+        displayControl.selectedSegment = displayMode == .native ? 1 : 0
+        displayControl.isEnabled = displayMode != nil
         displayControl.toolTip = "Choose one graphical frontend for the generated command"
         card.addSubview(displayControl)
 
-        let cubeCmd = vm.generateCubeCommand(displayMode: displayMode)
         let cmdScrollView = NSScrollView()
         cmdScrollView.translatesAutoresizingMaskIntoConstraints = false
         cmdScrollView.wantsLayer = true
@@ -452,7 +456,6 @@ class VMCommandsSheetController: NSWindowController, NSWindowDelegate {
         card.addSubview(cmdScrollView)
 
         commandTextView = NSTextView()
-        commandTextView.string = cubeCmd
         commandTextView.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
         commandTextView.textColor = NSColor(red: 0.90, green: 0.94, blue: 0.98, alpha: 1.0)
         commandTextView.backgroundColor = NSColor(white: 0.08, alpha: 1.0)
@@ -464,7 +467,7 @@ class VMCommandsSheetController: NSWindowController, NSWindowDelegate {
         commandTextView.textContainer?.widthTracksTextView = true
         cmdScrollView.documentView = commandTextView
 
-        let copyEngineBtn = NSButton(title: "Copy Direct Command", target: self, action: #selector(copyEngineClicked(_:)))
+        copyEngineBtn = NSButton(title: "Copy Direct Command", target: self, action: #selector(copyEngineClicked(_:)))
         copyEngineBtn.translatesAutoresizingMaskIntoConstraints = false
         copyEngineBtn.bezelStyle = .rounded
         copyEngineBtn.controlSize = .small
@@ -479,6 +482,7 @@ class VMCommandsSheetController: NSWindowController, NSWindowDelegate {
         launchButton.isEnabled = !vm.isRunning
         launchButton.toolTip = vm.isRunning ? "Stop the VM before launching it again" : "Start this managed VM using the selected display frontend"
         card.addSubview(launchButton)
+        updateEngineCommand()
 
         NSLayoutConstraint.activate([
             c2Sub.topAnchor.constraint(equalTo: headerAnchor, constant: 8),
@@ -540,7 +544,7 @@ class VMCommandsSheetController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func copyEngineClicked(_ sender: NSButton) {
-        let cubeCmd = vm.generateCubeCommand(displayMode: displayMode)
+        let cubeCmd = commandTextView.string
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(cubeCmd, forType: .string)
@@ -556,12 +560,32 @@ class VMCommandsSheetController: NSWindowController, NSWindowDelegate {
 
     @objc private func displayModeChanged(_ sender: NSSegmentedControl) {
         displayMode = sender.selectedSegment == 0 ? .vnc : .native
-        commandTextView.string = vm.generateCubeCommand(displayMode: displayMode)
+        updateEngineCommand()
         launchButton.title = launchButtonTitle()
     }
 
+    private func updateEngineCommand() {
+        let mode = displayMode
+        copyEngineBtn.isEnabled = false
+        commandTextView.string = "Resolving launch command…"
+        vm.resolveCubeCommand(displayMode: mode) { [weak self] result in
+            guard let self, self.displayMode == mode else { return }
+            switch result {
+            case .success(let command):
+                self.commandTextView.string = command
+                self.copyEngineBtn.isEnabled = true
+            case .failure(let error):
+                self.commandTextView.string = error.localizedDescription
+            }
+        }
+    }
+
     private func launchButtonTitle() -> String {
-        displayMode == .native ? "Start with Native Display" : "Start with VNC"
+        switch displayMode {
+        case .native: return "Start with Native Display"
+        case .vnc: return "Start with VNC"
+        case nil: return "Start VM"
+        }
     }
 
     @objc private func launchSelectedDisplay(_ sender: NSButton) {
